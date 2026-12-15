@@ -838,7 +838,7 @@ pub fn downloads_folder() -> PathBuf {
 }
 
 /// A command that never flashes a console window (the installed app has none of its own).
-fn quiet(program: &str) -> std::process::Command {
+pub fn quiet(program: &str) -> std::process::Command {
     let mut c = std::process::Command::new(program);
     #[cfg(windows)]
     {

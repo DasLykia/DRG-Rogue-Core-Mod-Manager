@@ -22,11 +22,12 @@
 - Browse and search every Rogue Core mod on Nexus Mods, with categories and sorting.
 - Install mods straight from Nexus. Premium accounts download inside the app; free accounts use the "Mod Manager Download" button or a normal manual download, which the app picks up from your Downloads folder.
 - Switch mods on and off, remove them, or drop in a `.pak` or `.zip` yourself. Mods already in your Paks folder are found automatically.
-- UE4SS mods work too.
+- UE4SS mods work too, and are matched to their Nexus page like any other mod.
+- Save file editor: unlock everything in one click, or only the cosmetics, only the enhancements, or level each class up to its highest level. The game must be closed; the app backs the save up before every change and can put it back.
 - See when a mod has a newer file on Nexus, or hasn't been updated since the last game patch.
 - Start the game with or without mods in one click.
 - Export your mod setup as a zip and send it to friends, so everyone plays with the same mods.
-- Mod backups, English and German, four themes, and a built-in search for the Rogue Core wiki.
+- Mod backups, English and German, four themes, and the Rogue Core wiki sorted into classes, game basics, weapons & equipment and enemies.
 - The app updates itself when a new version comes out.
 
 ## Installation

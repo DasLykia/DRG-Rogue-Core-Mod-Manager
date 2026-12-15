@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod icon;
+mod winstate;
 mod library;
 mod nexus;
 mod ui;
+mod save;
 mod updater;
 
 use eframe::egui::{self, vec2, Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Ui};
@@ -20,6 +22,7 @@ const IPC_PORT: u16 = 47813;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Page {
+    SaveEditor,
     Wiki,
     Library,
     Store,
@@ -62,7 +65,7 @@ enum Msg {
     DlProgress(u64, u64, u64),
     DlDone(u64, Result<PathBuf, String>),
     Ipc(String),
-    Wiki(Result<Vec<(String, String)>, String>),
+    Wiki(Result<nexus::WikiIndex, String>),
     Patch(Result<nexus::GamePatch, String>),
     Files(Result<HashMap<u32, Vec<NexusFile>>, String>),
     AppUpdate(Result<Option<velopack::UpdateInfo>, String>),
@@ -158,7 +161,14 @@ struct App {
     test_steps: Vec<serde_json::Value>,
     wiki_query: String,
     /// None: nothing searched; Some(None): searching.
-    wiki_results: Option<Option<Result<Vec<(String, String)>, String>>>,
+    wiki_results: Option<Option<Result<nexus::WikiIndex, String>>>,
+    /// Save editor: what the save holds now (None: not read yet), and the chosen changes.
+    save_sum: Option<Result<save::Summary, String>>,
+    save_levels: Vec<u32>,
+    save_cos: bool,
+    save_enh: bool,
+    shot_after: Option<f64>,
+    shot_taken: bool,
     /// Latest public game patch (Steam), once fetched.
     patch: Option<nexus::GamePatch>,
     /// Store filter: 0 all, 1 current, 2 possibly outdated.
@@ -172,6 +182,10 @@ struct App {
     app_updating: bool,
     shown_page: Page,
     page_since: f64,
+    /// Window size/position/maximized: last seen, last saved, and when it last changed.
+    win: Option<winstate::WinState>,
+    win_saved: Option<winstate::WinState>,
+    win_changed_at: f64,
 }
 
 fn main() -> eframe::Result<()> {
@@ -194,6 +208,10 @@ fn main() -> eframe::Result<()> {
     }
     let icon = egui::IconData { rgba: icon::icon_rgba(64), width: 64, height: 64 };
     let mut vp = egui::ViewportBuilder::default().with_title(APP_NAME).with_icon(Arc::new(icon)).with_decorations(false).with_inner_size([1280.0, 800.0]).with_min_inner_size([960.0, 620.0]);
+    let saved_win = if mode == Mode::Normal { winstate::load(&library::default_data_dir()) } else { None };
+    if let Some(s) = saved_win {
+        vp = vp.with_inner_size([s.w, s.h]).with_position([s.x, s.y]).with_maximized(s.maximized);
+    }
     if mode != Mode::Normal {
         vp = vp.with_active(false);
         #[cfg(windows)]
@@ -202,11 +220,11 @@ fn main() -> eframe::Result<()> {
         }
     }
     let options = eframe::NativeOptions { viewport: vp, ..Default::default() };
-    eframe::run_native(APP_NAME, options, Box::new(move |cc| Ok(Box::new(App::new(cc, mode, out_file, nxm)))))
+    eframe::run_native(APP_NAME, options, Box::new(move |cc| Ok(Box::new(App::new(cc, mode, out_file, nxm, saved_win)))))
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext, mode: Mode, out_file: Option<PathBuf>, nxm: Option<String>) -> App {
+    fn new(cc: &eframe::CreationContext, mode: Mode, out_file: Option<PathBuf>, nxm: Option<String>, saved_win: Option<winstate::WinState>) -> App {
         let (tx, rx) = channel();
         let data_dir = if mode == Mode::SelfTest {
             std::env::temp_dir().join(format!("cmm-selftest-{}", library::now()))
@@ -268,8 +286,17 @@ impl App {
             hud: Hud::default(),
             visited: HashSet::new(),
             test_steps: Vec::new(),
+            win: saved_win,
+            win_saved: saved_win,
+            win_changed_at: 0.0,
             wiki_query: String::new(),
             wiki_results: None,
+            save_sum: None,
+            save_levels: Vec::new(),
+            save_cos: false,
+            save_enh: false,
+            shot_after: None,
+            shot_taken: false,
             patch: None,
             store_fresh: 0,
             files: HashMap::new(),
@@ -312,6 +339,7 @@ impl App {
                 "add" => app.page = Page::AddMods,
                 "settings" => app.page = Page::Settings,
                 "wiki" => app.page = Page::Wiki,
+                "save" => app.page = Page::SaveEditor,
                 d => {
                     if let Some(id) = d.strip_prefix("detail:").and_then(|x| x.parse().ok()) {
                         app.open_detail(id);
@@ -688,7 +716,7 @@ impl App {
     fn link_local_mods(&mut self) {
         let Some(store) = &self.store else { return };
         let mut changed = false;
-        for m in self.lib.mods.iter_mut().filter(|m| m.nexus_id.is_none() && m.key.starts_with("local-")) {
+        for m in self.lib.mods.iter_mut().filter(|m| m.nexus_id.is_none() && (m.key.starts_with("local-") || m.key.starts_with("ue4ss-"))) {
             let key = name_key(&m.name);
             if let Some(s) = store.iter().find(|s| !key.is_empty() && name_key(&s.name) == key) {
                 m.nexus_id = Some(s.id);
@@ -914,6 +942,9 @@ impl App {
                 ui.add_space(12.0);
                 nav_group(ui, t("Hilfe", "Help"));
                 self.nav_item(ui, "📖", "Wiki", Page::Wiki, None);
+                ui.add_space(12.0);
+                nav_group(ui, t("Spiel", "Game"));
+                self.nav_item(ui, "💾", t("Spielstand", "Save file"), Page::SaveEditor, None);
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     if let Some(v) = self.app_update.as_ref().map(|u| u.TargetFullRelease.Version.clone()) {
                         let label = if self.app_updating { t("⏳ Update wird installiert…", "⏳ Installing update…").to_string() } else { crate::tf!("⬆ App-Update {}", "⬆ App update {}", v) };
@@ -1745,102 +1776,219 @@ impl App {
     }
 
     fn page_wiki(&mut self, ui: &mut Ui) {
-        self.page_header(ui, "Wiki", None, t("Das Deep Rock Galactic Wiki zu Rogue Core", "The Deep Rock Galactic wiki for Rogue Core"), |_, ui| {
+        if self.wiki_results.is_none() {
+            self.wiki_results = Some(None);
+            self.spawn(|| Msg::Wiki(nexus::wiki_index()));
+        }
+        self.page_header(ui, "Wiki", None, t("Das Deep Rock Galactic Wiki zu Rogue Core – nach Themen sortiert", "The Deep Rock Galactic wiki for Rogue Core – sorted by topic"), |s, ui| {
             if primary_button(ui, t("🌐 Wiki öffnen", "🌐 Open wiki")).clicked() {
                 library::open_url(nexus::WIKI_MAIN);
             }
+            if outline_button(ui, t("🔄 Neu laden", "🔄 Reload")).clicked() {
+                s.wiki_results = None;
+            }
         });
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            card(ui, 18, |ui| {
+        let idx = match self.wiki_results.clone() {
+            Some(Some(Ok(idx))) => idx,
+            Some(Some(Err(e))) => {
+                notice(ui, &crate::tf!("Wiki nicht erreichbar: {}", "Couldn't reach the wiki: {}", e), pal().destructive);
+                return;
+            }
+            _ => {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Image::new(egui::load::SizedTexture::new(self.logo.id(), vec2(56.0, 56.0))));
-                    ui.add_space(6.0);
+                    ui.spinner();
+                    ui.label(RichText::new(t("Lade Seitenliste…", "Loading the page list…")).color(pal().muted_fg));
+                });
+                return;
+            }
+        };
+        let sections: [(&str, &str, &str, &Vec<String>); 5] = [
+            ("👷", "Klassen", "Classes", &idx.classes),
+            ("📘", "Spielwissen", "Game basics", &idx.basics),
+            ("🔫", "Waffen & Ausrüstung", "Weapons & equipment", &idx.equipment),
+            ("👾", "Gegner", "Enemies", &idx.creatures),
+            ("📄", "Weitere Seiten", "More pages", &idx.other),
+        ];
+        let r = ui.add(egui::TextEdit::singleline(&mut self.wiki_query).hint_text(format!("🔍 {}", t("Seite finden, z. B. Trident, Spotter, Boomtick…", "Find a page, e.g. Trident, Spotter, Boomtick…"))).desired_width(420.0).margin(Margin::symmetric(8, 6)));
+        let q = self.wiki_query.trim().to_lowercase();
+        let hits: Vec<(&str, &String)> = sections.iter().flat_map(|(_, de, en, v)| v.iter().map(move |p| (if is_english() { *en } else { *de }, p))).filter(|(_, p)| !q.is_empty() && p.to_lowercase().contains(&q)).collect();
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if let Some((_, p)) = hits.first() {
+                library::open_url(&nexus::wiki_url(&format!("Rogue Core:{p}")));
+            }
+        }
+        ui.add_space(10.0);
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if !q.is_empty() {
+                section_title(ui, &crate::tf!("{} Treffer", "{} results", hits.len()));
+                if hits.is_empty() {
+                    ui.label(RichText::new(t("Keine Seite mit diesem Namen. Enter öffnet sonst den ersten Treffer.", "No page with that name. Enter opens the first result.")).color(pal().muted_fg));
+                }
+                for (section, p) in &hits {
+                    ui.horizontal(|ui| {
+                        if tab_button(ui, &format!("{p}  ↗"), false).clicked() {
+                            library::open_url(&nexus::wiki_url(&format!("Rogue Core:{p}")));
+                        }
+                        ui.label(RichText::new(*section).small().color(pal().muted_fg));
+                    });
+                }
+                return;
+            }
+            for (icon, de, en, pages) in sections {
+                if pages.is_empty() {
+                    continue;
+                }
+                let title = format!("{icon}  {}  ·  {}", if is_english() { en } else { de }, pages.len());
+                let open = de != "Weitere Seiten";
+                card(ui, 14, |ui| {
+                    egui::CollapsingHeader::new(RichText::new(title).size(15.0).family(semibold()).color(pal().fg)).id_salt(de).default_open(open).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            for p in pages {
+                                if outline_button(ui, p).on_hover_text(t("Im Wiki öffnen ↗", "Open in wiki ↗")).clicked() {
+                                    library::open_url(&nexus::wiki_url(&format!("Rogue Core:{p}")));
+                                }
+                            }
+                        });
+                    });
+                });
+                ui.add_space(10.0);
+            }
+        });
+    }
+
+    fn save_backup_dir(&self) -> PathBuf {
+        self.lib.data_dir.join("save-backups")
+    }
+
+    fn load_save(&mut self) {
+        let r = save::find(&self.lib.settings.game_dir)
+            .ok_or_else(|| t("Kein Spielstand gefunden (RogueCore\\Saved\\SaveGames\\<SteamID>_Player.sav). Ist der Spielordner richtig und wurde das Spiel schon gespielt?", "No save found (RogueCore\\Saved\\SaveGames\\<SteamID>_Player.sav). Is the game folder right and has the game been played?").to_string())
+            .and_then(|p| save::load(&p));
+        if let Ok(s) = &r {
+            self.save_levels = s.classes.iter().map(|c| save::level_for_xp(c.xp)).collect();
+        }
+        self.save_cos = false;
+        self.save_enh = false;
+        self.save_sum = Some(r);
+    }
+
+    fn page_save(&mut self, ui: &mut Ui) {
+        if self.save_sum.is_none() {
+            self.load_save();
+        }
+        self.page_header(ui, t("Spielstand", "Save file"), None, t("Freischalten und leveln – direkt im Spielstand", "Unlock and level up – right in the save file"), |s, ui| {
+            if outline_button(ui, t("🔄 Neu laden", "🔄 Reload")).clicked() {
+                s.load_save();
+            }
+            if outline_button(ui, t("📁 Sicherungen", "📁 Backups")).clicked() {
+                let _ = std::fs::create_dir_all(s.save_backup_dir());
+                library::open_folder(&s.save_backup_dir());
+            }
+        });
+        let sum = match self.save_sum.clone() {
+            Some(Ok(s)) => s,
+            Some(Err(e)) => {
+                notice(ui, &e, pal().destructive);
+                return;
+            }
+            None => return,
+        };
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            notice(ui, t("Spiel vorher schließen. Vor jedem Speichern legt die App eine Sicherung an; unten lässt sie sich zurückspielen. Auf öffentlichen Servern auf eigene Verantwortung.", "Close the game first. The app backs the save up before every change; you can put it back below. Use on public lobbies at your own risk."), pal().secondary);
+            ui.add_space(10.0);
+            card(ui, 16, |ui| {
+                ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Rogue Core Wiki").size(18.0).family(semibold()).color(pal().fg));
-                        ui.label(RichText::new(t("Waffen, Klassen, Gegner, Bio-Booster und mehr – auf deeprockgalactic.wiki.gg.", "Weapons, classes, enemies, bio boosters and more – on deeprockgalactic.wiki.gg.")).color(pal().muted_fg));
+                        ui.label(RichText::new(t("⭐ 100 % – alles freischalten", "⭐ 100 % – unlock everything")).size(16.0).family(semibold()).color(pal().fg));
+                        ui.label(RichText::new(t("Alle Kosmetik, alle Verbesserungen und jede Klasse auf ihr Höchstlevel. Danach unten speichern.", "All cosmetics, all enhancements and every class at its highest level. Then save below.")).color(pal().muted_fg));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if outline_button(ui, t("Hauptseite öffnen ↗", "Open main page ↗")).clicked() {
-                            library::open_url(nexus::WIKI_MAIN);
+                        if primary_button(ui, t("Auswählen", "Select")).clicked() {
+                            self.save_cos = true;
+                            self.save_enh = true;
+                            self.save_levels = sum.classes.iter().map(|c| save::max_level(c.ascensions)).collect();
                         }
                     });
                 });
             });
-            ui.add_space(16.0);
-            section_title(ui, t("Wiki durchsuchen", "Search the wiki"));
-            let mut go = false;
-            ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.wiki_query).hint_text(format!("🔍 {}", t("z. B. Gunner, Bio Booster, Waffe…", "e.g. gunner, bio booster, weapon…"))).desired_width(380.0).margin(Margin::symmetric(8, 6)));
-                go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                go |= primary_button(ui, t("Suchen", "Search")).clicked();
+            ui.add_space(10.0);
+            settings_card(ui, t("Freischalten", "Unlock"), |ui| {
+                let cos = match sum.cosmetics {
+                    Some([a, b]) => crate::tf!("Jetzt: Blatt 1 {}/{}, Blatt 2 {}/{}", "Now: sheet 1 {}/{}, sheet 2 {}/{}", a, save::SHEETS[0].1.len(), b, save::SHEETS[1].1.len()),
+                    None => t("Noch keine Kosmetik-Daten im Spielstand.", "No cosmetics data in the save yet.").into(),
+                };
+                setting_row(ui, t("Alle Kosmetik", "All cosmetics"), &cos, |ui| {
+                    toggle(ui, &mut self.save_cos);
+                });
+                let enh = crate::tf!("Jetzt: {}/{} gekauft", "Now: {}/{} bought", sum.enhancements, save::ENHANCEMENT_NODES.len());
+                setting_row(ui, t("Alle Verbesserungen", "All enhancements"), &enh, |ui| {
+                    toggle(ui, &mut self.save_enh);
+                });
             });
-            if go && !self.wiki_query.trim().is_empty() {
-                let q = self.wiki_query.trim().to_string();
-                self.wiki_results = Some(None);
-                self.spawn(move || Msg::Wiki(nexus::wiki_search(&q)));
-            }
-            ui.add_space(8.0);
-            match self.wiki_results.clone() {
-                None => {}
-                Some(None) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new(t("Suche im Wiki…", "Searching the wiki…")).color(pal().muted_fg));
+            settings_card(ui, t("Klassen leveln", "Level classes"), |ui| {
+                ui.label(RichText::new(t("Höchstlevel hängt vom Aufstieg ab (15 bis 30).", "The highest level depends on ascension (15 to 30).")).small().color(pal().muted_fg));
+                ui.add_space(6.0);
+                for (i, c) in sum.classes.iter().enumerate() {
+                    let now = save::level_for_xp(c.xp);
+                    let max = save::max_level(c.ascensions);
+                    let desc = crate::tf!("Level {} · Aufstieg {} · max. {}", "Level {} · ascension {} · max {}", now, c.ascensions, max);
+                    setting_row(ui, c.name, &desc, |ui| {
+                        if outline_button(ui, "Max").clicked() {
+                            self.save_levels[i] = max;
+                        }
+                        ui.add(egui::Slider::new(&mut self.save_levels[i], 1..=max));
                     });
                 }
-                Some(Some(Err(e))) => notice(ui, &crate::tf!("Wiki nicht erreichbar: {}", "Couldn't reach the wiki: {}", e), pal().destructive),
-                Some(Some(Ok(hits))) if hits.is_empty() => {
-                    ui.label(RichText::new(t("Keine Treffer.", "No results.")).color(pal().muted_fg));
-                }
-                Some(Some(Ok(hits))) => {
-                    for (title, snippet) in hits {
-                        self.wiki_row(ui, &title, &snippet);
+            });
+            let levels: Vec<Option<u32>> = sum.classes.iter().zip(&self.save_levels).map(|(c, l)| (*l != save::level_for_xp(c.xp)).then_some(*l)).collect();
+            let changes = self.save_cos || self.save_enh || levels.iter().any(Option::is_some);
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(changes, |ui| {
+                    if primary_button(ui, t("💾 Änderungen speichern", "💾 Save changes")).clicked() {
+                        let plan = save::Plan { all_cosmetics: self.save_cos, all_enhancements: self.save_enh, levels };
+                        match save::write(&sum.path, &self.save_backup_dir(), &plan) {
+                            Ok(_) => {
+                                self.toast(t("Spielstand gespeichert (Sicherung angelegt)", "Save written (backup made)"), false);
+                                self.load_save();
+                            }
+                            Err(e) => self.toast(e, true),
+                        }
                     }
+                });
+                if !changes {
+                    ui.label(RichText::new(t("Nichts ausgewählt.", "Nothing selected.")).small().color(pal().muted_fg));
                 }
-            }
-            ui.add_space(16.0);
-            section_title(ui, t("Schnellzugriff", "Quick links"));
-            let links: [(&str, &str, &str, &str); 6] = [
-                ("Rogue Core:Equipment", "Ausrüstung", "Equipment", "⚒"),
-                ("Rogue Core:Core Spawn", "Core Spawn", "Core Spawn", "👾"),
-                ("Rogue Core:Bio Booster Decks", "Bio-Booster-Decks", "Bio Booster Decks", "💉"),
-                ("Rogue Core:Alterations", "Veränderungen", "Alterations", "🔧"),
-                ("Rogue Core:Ascension", "Aufstieg", "Ascension", "⬆"),
-                ("Rogue Core:Accessories", "Zubehör", "Accessories", "🎒"),
-            ];
-            grid(ui, links.len(), 230.0, 64.0, |ui, i| {
-                let (page, de, en, icon) = links[i];
-                let rect = ui.max_rect();
-                let resp = ui.interact(rect, ui.id().with(page), Sense::click());
-                card_frame(ui, rect, &resp);
-                let p = ui.painter();
-                p.text(rect.left_center() + vec2(18.0, 0.0), egui::Align2::LEFT_CENTER, icon, egui::FontId::proportional(20.0), pal().primary);
-                p.text(rect.left_center() + vec2(50.0, -8.0), egui::Align2::LEFT_CENTER, if is_english() { en } else { de }, egui::FontId::new(14.0, semibold()), pal().fg);
-                p.text(rect.left_center() + vec2(50.0, 10.0), egui::Align2::LEFT_CENTER, t("Im Wiki öffnen ↗", "Open in wiki ↗"), egui::FontId::proportional(11.5), pal().muted_fg);
-                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    library::open_url(&nexus::wiki_url(page));
+            });
+            ui.add_space(14.0);
+            settings_card(ui, t("Sicherungen", "Backups"), |ui| {
+                let backups = save::backups(&self.save_backup_dir());
+                if backups.is_empty() {
+                    ui.label(RichText::new(t("Noch keine – die erste entsteht beim ersten Speichern.", "None yet – the first is made on the first save.")).small().color(pal().muted_fg));
+                }
+                let mut restore = None;
+                for b in backups.iter().take(10) {
+                    ui.horizontal(|ui| {
+                        let secs = b.file_stem().and_then(|s| s.to_string_lossy().rsplit('-').next().and_then(|x| x.parse::<u64>().ok())).unwrap_or(0);
+                        ui.label(RichText::new(format!("{} · {}", ago(secs), fmt_date(&unix_to_iso(secs)))).color(pal().fg));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if outline_button(ui, t("Zurückspielen", "Restore")).clicked() {
+                                restore = Some(b.clone());
+                            }
+                        });
+                    });
+                }
+                if let Some(b) = restore {
+                    match save::restore(&b, &sum.path) {
+                        Ok(()) => {
+                            self.toast(t("Sicherung zurückgespielt", "Backup restored"), false);
+                            self.load_save();
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
                 }
             });
         });
-    }
-
-    fn wiki_row(&mut self, ui: &mut Ui, title: &str, snippet: &str) {
-        let shown = title.strip_prefix("Rogue Core:").unwrap_or(title);
-        let resp = card(ui, 12, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(shown).family(semibold()).color(pal().fg));
-                    ui.add(egui::Label::new(RichText::new(shorten(snippet, 180)).small().color(pal().muted_fg)).wrap());
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| outline_button(ui, t("Öffnen ↗", "Open ↗")).clicked())
-                    .inner
-            })
-            .inner
-        });
-        if resp {
-            library::open_url(&nexus::wiki_url(title));
-        }
-        ui.add_space(6.0);
     }
 
     fn delete_dialog(&mut self, ctx: &egui::Context) {
@@ -1996,6 +2144,32 @@ fn resize_edges(ctx: &egui::Context) {
     }
 }
 
+impl App {
+    /// Saves the window state shortly after it changes, and right away when the window closes.
+    fn track_window(&mut self, ctx: &egui::Context) {
+        if self.mode != Mode::Normal {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let cur = winstate::current(ctx, self.win);
+        if cur != self.win {
+            self.win = cur;
+            self.win_changed_at = now;
+        }
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if let Some(w) = self.win {
+            if Some(w) != self.win_saved {
+                if closing || now - self.win_changed_at > 0.5 {
+                    winstate::save(&self.lib.data_dir, &w);
+                    self.win_saved = Some(w);
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(600));
+                }
+            }
+        }
+    }
+}
+
 impl eframe::App for App {
     // eframe's default is near-black, which shows as dark seams between panels in the light theme.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -2005,6 +2179,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame += 1;
         self.poll();
+        self.track_window(ctx);
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() {
             self.install_local(dropped);
@@ -2048,6 +2223,7 @@ impl eframe::App for App {
                 Page::AddMods => self.page_add(ui),
                 Page::Settings => self.page_settings(ui),
                 Page::Wiki => self.page_wiki(ui),
+                Page::SaveEditor => self.page_save(ui),
             }
         });
         if self.page != self.last_page {
@@ -2075,7 +2251,11 @@ impl eframe::App for App {
             }
             Mode::Screenshot => {
                 ctx.request_repaint();
-                if self.frame == 120 {
+                // Take it after 120 frames, or later while a page is still loading its list (at most ~10 s).
+                let loading = self.page == Page::Wiki && matches!(self.wiki_results, Some(None));
+                let since = *self.shot_after.get_or_insert(ctx.input(|i| i.time));
+                if self.frame >= 120 && !self.shot_taken && (!loading || ctx.input(|i| i.time) - since > 10.0) {
+                    self.shot_taken = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
                 }
                 let shot = ctx.input(|i| {
@@ -2092,7 +2272,7 @@ impl eframe::App for App {
                     let _ = image::save_buffer(p, &bytes, img.size[0] as u32, img.size[1] as u32, image::ColorType::Rgba8);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                if self.frame > 600 {
+                if ctx.input(|i| i.time) - since > 20.0 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }

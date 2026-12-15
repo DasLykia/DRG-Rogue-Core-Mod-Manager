@@ -1,5 +1,9 @@
 # Credits and sources
 
+This build uses none of the original game's own files.
+
+The save editor contains only numbers and IDs read from Deep Rock Galactic: Rogue Core's data (class IDs, the XP table, the node lists of the enhancement tree and both cosmetic sheets; see MECHANICS.md). It reads and writes the player's own save with [uesave](https://github.com/trumank/uesave-rs) (MIT).
+
 ## Files from the original used in this build
 
 None. The app bundles no image, font, sound or code file from the original program or the game.

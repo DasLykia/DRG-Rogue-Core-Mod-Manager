@@ -377,36 +377,83 @@ fn patch_name(title: &str) -> Option<String> {
 
 pub const WIKI_MAIN: &str = "https://deeprockgalactic.wiki.gg/wiki/Rogue_Core:Main";
 
-/// Searches the wiki's "Rogue Core" namespace (6000); returns (page title, plain snippet).
-pub fn wiki_search(q: &str) -> Result<Vec<(String, String)>, String> {
-    let v: Value = agent()
-        .get("https://deeprockgalactic.wiki.gg/api.php")
-        .query("action", "query")
-        .query("list", "search")
-        .query("srsearch", q)
-        .query("srnamespace", "6000")
-        .query("srlimit", "20")
-        .query("format", "json")
-        .call()
-        .map_err(|e| e.to_string())?
-        .into_json()
-        .map_err(|e| e.to_string())?;
-    let hits = v["query"]["search"].as_array().cloned().unwrap_or_default();
-    Ok(hits.iter().map(|h| (s(&h["title"]), html_unescape(&strip_tags(&s(&h["snippet"]))))).collect())
+/// The wiki's Rogue Core pages (namespace 6000) sorted into sections; titles without "Rogue Core:".
+#[derive(Clone, Debug, Default)]
+pub struct WikiIndex {
+    pub classes: Vec<String>,
+    pub basics: Vec<String>,
+    pub equipment: Vec<String>,
+    pub creatures: Vec<String>,
+    pub other: Vec<String>,
 }
 
-fn strip_tags(t: &str) -> String {
-    let mut out = String::new();
-    let mut inside = false;
-    for c in t.chars() {
-        match c {
-            '<' => inside = true,
-            '>' => inside = false,
-            c if !inside => out.push(c),
-            _ => {}
+const WIKI_API: &str = "https://deeprockgalactic.wiki.gg/api.php";
+const WIKI_NS: &str = "Rogue Core:";
+pub const WIKI_CLASSES: [&str; 5] = ["Falconer", "Guardian", "Retcon", "Slicer", "Spotter"];
+
+fn wiki_get(params: &[(&str, &str)]) -> Result<Value, String> {
+    let mut req = agent().get(WIKI_API).query("format", "json");
+    for (k, v) in params {
+        req = req.query(k, v);
+    }
+    req.call().map_err(|e| e.to_string())?.into_json().map_err(|e| e.to_string())
+}
+
+/// Pages in the Rogue Core namespace that a page links to.
+fn wiki_links(page: &str) -> Result<Vec<String>, String> {
+    let v = wiki_get(&[("action", "parse"), ("page", page), ("prop", "links")])?;
+    Ok(v["parse"]["links"].as_array().into_iter().flatten().filter(|l| l["ns"] == 6000 && l.get("exists").is_some()).map(|l| s(&l["*"])).collect())
+}
+
+/// Loads every real page once (no redirects) and groups them by the wiki's own overview pages.
+pub fn wiki_index() -> Result<WikiIndex, String> {
+    let mut all = Vec::new();
+    let mut cont = String::new();
+    loop {
+        let mut p = vec![("action", "query"), ("list", "allpages"), ("apnamespace", "6000"), ("apfilterredir", "nonredirects"), ("aplimit", "500")];
+        if !cont.is_empty() {
+            p.push(("apcontinue", cont.as_str()));
+        }
+        let v = wiki_get(&p)?;
+        all.extend(v["query"]["allpages"].as_array().into_iter().flatten().map(|x| s(&x["title"])));
+        match v["continue"]["apcontinue"].as_str() {
+            Some(c) if all.len() < 5000 => cont = c.to_string(),
+            _ => break,
         }
     }
-    out
+    let (main, equip, creatures) = (wiki_links("Rogue_Core:Main")?, wiki_links("Rogue_Core:Equipment")?, wiki_links("Rogue_Core:Creatures")?);
+    Ok(group_wiki(&all, &main, &equip, &creatures))
+}
+
+/// Sorts page titles into sections; drafts, sandboxes and old alpha notes are left out.
+pub fn group_wiki(all: &[String], main: &[String], equip: &[String], creatures: &[String]) -> WikiIndex {
+    let short = |t: &String| t.strip_prefix(WIKI_NS).unwrap_or(t).to_string();
+    let junk = |t: &str| {
+        let l = t.to_lowercase();
+        l.contains("/wip") || l.contains("sandbox") || l.starts_with("template:") || l.starts_with("alpha ") || l.contains("closed alpha") || l == "main"
+    };
+    let pages: Vec<String> = all.iter().map(short).filter(|t| !junk(t)).collect();
+    let has = |list: &[String], t: &String| list.iter().any(|x| short(x) == *t);
+    let mut idx = WikiIndex::default();
+    for t in pages {
+        let section = if WIKI_CLASSES.contains(&t.as_str()) {
+            &mut idx.classes
+        } else if has(main, &t) {
+            &mut idx.basics
+        } else if has(equip, &t) {
+            &mut idx.equipment
+        } else if has(creatures, &t) {
+            &mut idx.creatures
+        } else {
+            &mut idx.other
+        };
+        section.push(t);
+    }
+    let key = |t: &String| t.trim_start_matches(['"', '\'', '.']).to_lowercase();
+    for v in [&mut idx.classes, &mut idx.basics, &mut idx.equipment, &mut idx.creatures, &mut idx.other] {
+        v.sort_by_key(key);
+    }
+    idx
 }
 
 /// Web address of a wiki page title ("Rogue Core:Bio Booster Decks").
@@ -544,7 +591,16 @@ mod tests {
         assert_eq!(pending_update(&files[..3], None, &["ModHub_P.pak".into()]).map(|x| x.id), None);
         assert_eq!(patch_name("HOT FIX: RC:EA:03.00.01").as_deref(), Some("EA 03.00.01"));
         assert_eq!(patch_name("Rogue Core’s FREE WEEKEND is here"), None);
-        assert_eq!(strip_tags("a <span class=\"x\">b</span> c"), "a b c");
+        let p = |v: &[&str]| v.iter().map(|x| format!("{WIKI_NS}{x}")).collect::<Vec<_>>();
+        // With CMM_LIVE=1 this also checks the live wiki.
+        if std::env::var("CMM_LIVE").is_ok() {
+            let live = wiki_index().unwrap();
+            println!("classes={:?}\nbasics={}\nequipment={}\ncreatures={}\nother={:?}", live.classes, live.basics.len(), live.equipment.len(), live.creatures.len(), live.other);
+            assert_eq!(live.classes.len(), 5);
+            assert!(live.equipment.len() > 30 && live.creatures.len() > 15);
+        }
+        let idx = group_wiki(&p(&["Falconer", "Missions", "\"Decker\" SMG", "Boomtick", "Cave Vine", "Core Spawn/wip", "Alpha 3", "Main"]), &p(&["Missions", "Falconer"]), &p(&["\"Decker\" SMG"]), &p(&["Boomtick"]));
+        assert_eq!((idx.classes, idx.basics, idx.equipment, idx.creatures, idx.other), (vec!["Falconer".into()], vec!["Missions".into()], vec!["\"Decker\" SMG".into()], vec!["Boomtick".into()], vec!["Cave Vine".to_string()]));
         assert_eq!(strip_bbcode("[size=4][b]Hi[/b][/size] [1] x&#92;y"), "Hi [1] x\\y");
     }
 }
