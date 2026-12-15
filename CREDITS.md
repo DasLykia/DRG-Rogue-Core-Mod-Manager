@@ -4,6 +4,8 @@ This build uses none of the original game's own files.
 
 The save editor contains only numbers and IDs read from Deep Rock Galactic: Rogue Core's data (class IDs, the XP table, the node lists of the enhancement tree and both cosmetic sheets; see MECHANICS.md). It reads and writes the player's own save with [uesave](https://github.com/trumank/uesave-rs) (MIT).
 
+Wiki pages are shown with Microsoft Edge WebView2 through [wry](https://github.com/tauri-apps/wry) (MIT/Apache-2.0). `assets/WebView2Loader.dll` is Microsoft's redistributable WebView2 loader (from the WebView2 SDK, shipped in the `webview2-com-sys` crate); it must sit next to the program. Class portraits on the wiki page are loaded at run time from deeprockgalactic.wiki.gg.
+
 ## Files from the original used in this build
 
 None. The app bundles no image, font, sound or code file from the original program or the game.

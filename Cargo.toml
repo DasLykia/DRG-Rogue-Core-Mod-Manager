@@ -11,6 +11,7 @@ native-tls = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 uesave = "0.7"
+wry = { version = "0.53", default-features = false, features = ["os-webview"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 rfd = "0.15"
 velopack = "1.2.161"

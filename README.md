@@ -27,7 +27,7 @@
 - See when a mod has a newer file on Nexus, or hasn't been updated since the last game patch.
 - Start the game with or without mods in one click.
 - Export your mod setup as a zip and send it to friends, so everyone plays with the same mods.
-- Mod backups, English and German, four themes, and the Rogue Core wiki sorted into classes, game basics, weapons & equipment and enemies.
+- Mod backups, English and German, four themes, and the Rogue Core wiki sorted into classes, game basics, weapons & equipment and enemies – its pages open right inside the app.
 - The app updates itself when a new version comes out.
 
 ## Installation

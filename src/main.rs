@@ -23,6 +23,8 @@ const IPC_PORT: u16 = 47813;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Page {
     SaveEditor,
+    /// A wiki page shown inside the app (address in wiki_url).
+    WikiView,
     Wiki,
     Library,
     Store,
@@ -169,6 +171,14 @@ struct App {
     save_enh: bool,
     shot_after: Option<f64>,
     shot_taken: bool,
+    /// The in-app browser for wiki pages (WebView2), its data folder, and where it should sit.
+    webview: Option<wry::WebView>,
+    web_ctx: Option<wry::WebContext>,
+    webview_err: Option<String>,
+    webview_rect: Option<egui::Rect>,
+    webview_bounds: Option<egui::Rect>,
+    wiki_url: String,
+    wiki_loaded: String,
     /// Latest public game patch (Steam), once fetched.
     patch: Option<nexus::GamePatch>,
     /// Store filter: 0 all, 1 current, 2 possibly outdated.
@@ -297,6 +307,13 @@ impl App {
             save_enh: false,
             shot_after: None,
             shot_taken: false,
+            webview: None,
+            web_ctx: None,
+            webview_err: None,
+            webview_rect: None,
+            webview_bounds: None,
+            wiki_url: nexus::WIKI_MAIN.into(),
+            wiki_loaded: String::new(),
             patch: None,
             store_fresh: 0,
             files: HashMap::new(),
@@ -339,6 +356,7 @@ impl App {
                 "add" => app.page = Page::AddMods,
                 "settings" => app.page = Page::Settings,
                 "wiki" => app.page = Page::Wiki,
+                "wikiview" => app.open_wiki("Falconer"),
                 "save" => app.page = Page::SaveEditor,
                 d => {
                     if let Some(id) = d.strip_prefix("detail:").and_then(|x| x.parse().ok()) {
@@ -967,7 +985,7 @@ impl App {
     }
 
     fn nav_item(&mut self, ui: &mut Ui, icon: &str, label: &str, page: Page, badge: Option<String>) {
-        let active = self.page == page || (page == Page::Store && matches!(self.page, Page::Detail(_)));
+        let active = self.page == page || (page == Page::Store && matches!(self.page, Page::Detail(_))) || (page == Page::Wiki && self.page == Page::WikiView);
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
         let c = pal();
         let a = ui.ctx().animate_bool_with_time(resp.id.with("a"), active, 0.18);
@@ -1775,86 +1793,245 @@ impl App {
         });
     }
 
+    /// Shows a wiki page (title in the Rogue Core namespace, or a full address) inside the app.
+    fn open_wiki(&mut self, page: &str) {
+        self.wiki_url = if page.starts_with("https://") { page.to_string() } else { nexus::wiki_url(&format!("Rogue Core:{page}")) };
+        self.page = Page::WikiView;
+    }
+
     fn page_wiki(&mut self, ui: &mut Ui) {
         if self.wiki_results.is_none() {
             self.wiki_results = Some(None);
             self.spawn(|| Msg::Wiki(nexus::wiki_index()));
         }
-        self.page_header(ui, "Wiki", None, t("Das Deep Rock Galactic Wiki zu Rogue Core – nach Themen sortiert", "The Deep Rock Galactic wiki for Rogue Core – sorted by topic"), |s, ui| {
-            if primary_button(ui, t("🌐 Wiki öffnen", "🌐 Open wiki")).clicked() {
-                library::open_url(nexus::WIKI_MAIN);
-            }
-            if outline_button(ui, t("🔄 Neu laden", "🔄 Reload")).clicked() {
-                s.wiki_results = None;
-            }
-        });
         let idx = match self.wiki_results.clone() {
-            Some(Some(Ok(idx))) => idx,
+            Some(Some(Ok(idx))) => Some(idx),
             Some(Some(Err(e))) => {
                 notice(ui, &crate::tf!("Wiki nicht erreichbar: {}", "Couldn't reach the wiki: {}", e), pal().destructive);
+                if outline_button(ui, t("Erneut versuchen", "Try again")).clicked() {
+                    self.wiki_results = None;
+                }
                 return;
             }
-            _ => {
+            _ => None,
+        };
+        let total = idx.as_ref().map_or(0, |i| i.classes.len() + i.basics.len() + i.equipment.len() + i.creatures.len() + i.other.len());
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            // Hero: logo, title, search and the main page.
+            let c = pal();
+            egui::Frame::new()
+                .fill(lerp_color(c.card, c.primary, 0.08))
+                .stroke(Stroke::new(1.0f32, lerp_color(c.border, c.primary, 0.35)))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(22))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Image::new(egui::load::SizedTexture::new(self.logo.id(), vec2(72.0, 72.0))));
+                        ui.add_space(12.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Rogue Core Wiki").size(26.0).family(semibold()).color(c.fg));
+                            ui.label(RichText::new(t("Klassen, Waffen, Gegner und alles Wissen zu Deep Rock Galactic: Rogue Core – direkt hier in der App.", "Classes, weapons, enemies and everything about Deep Rock Galactic: Rogue Core – right here in the app.")).color(c.muted_fg));
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if total > 0 {
+                                    pill(ui, &crate::tf!("{} Seiten", "{} pages", total), c.secondary, c.secondary_fg);
+                                }
+                                pill(ui, "deeprockgalactic.wiki.gg", c.secondary, c.muted_fg);
+                            });
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            if primary_button(ui, t("📖 Hauptseite", "📖 Main page")).clicked() {
+                                self.open_wiki("Main");
+                            }
+                            if tab_button(ui, "🔄", false).on_hover_text(t("Seitenliste neu laden", "Reload the page list")).clicked() {
+                                self.wiki_results = None;
+                            }
+                        });
+                    });
+                    ui.add_space(14.0);
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.wiki_query)
+                            .hint_text(format!("🔍 {}", t("Seite finden, z. B. Trident, Spotter, Boomtick…", "Find a page, e.g. Trident, Spotter, Boomtick…")))
+                            .desired_width(f32::INFINITY)
+                            .font(egui::FontId::proportional(16.0))
+                            .margin(Margin::symmetric(12, 10)),
+                    );
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        let q = self.wiki_query.trim().to_lowercase();
+                        let first = idx.as_ref().and_then(|i| [&i.classes, &i.basics, &i.equipment, &i.creatures, &i.other].into_iter().flatten().find(|p| p.to_lowercase().contains(&q)).cloned());
+                        if let Some(p) = first.filter(|_| !q.is_empty()) {
+                            self.open_wiki(&p);
+                        }
+                    }
+                });
+            ui.add_space(16.0);
+            let Some(idx) = idx else {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new(t("Lade Seitenliste…", "Loading the page list…")).color(pal().muted_fg));
+                    ui.label(RichText::new(t("Lade Seitenliste…", "Loading the page list…")).color(c.muted_fg));
                 });
                 return;
-            }
-        };
-        let sections: [(&str, &str, &str, &Vec<String>); 5] = [
-            ("👷", "Klassen", "Classes", &idx.classes),
-            ("📘", "Spielwissen", "Game basics", &idx.basics),
-            ("🔫", "Waffen & Ausrüstung", "Weapons & equipment", &idx.equipment),
-            ("👾", "Gegner", "Enemies", &idx.creatures),
-            ("📄", "Weitere Seiten", "More pages", &idx.other),
-        ];
-        let r = ui.add(egui::TextEdit::singleline(&mut self.wiki_query).hint_text(format!("🔍 {}", t("Seite finden, z. B. Trident, Spotter, Boomtick…", "Find a page, e.g. Trident, Spotter, Boomtick…"))).desired_width(420.0).margin(Margin::symmetric(8, 6)));
-        let q = self.wiki_query.trim().to_lowercase();
-        let hits: Vec<(&str, &String)> = sections.iter().flat_map(|(_, de, en, v)| v.iter().map(move |p| (if is_english() { *en } else { *de }, p))).filter(|(_, p)| !q.is_empty() && p.to_lowercase().contains(&q)).collect();
-        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            if let Some((_, p)) = hits.first() {
-                library::open_url(&nexus::wiki_url(&format!("Rogue Core:{p}")));
-            }
-        }
-        ui.add_space(10.0);
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            };
+            let sections: [(&str, &str, &str, &Vec<String>); 4] = [
+                ("📘", "Spielwissen", "Game basics", &idx.basics),
+                ("🔫", "Waffen & Ausrüstung", "Weapons & equipment", &idx.equipment),
+                ("👾", "Gegner", "Enemies", &idx.creatures),
+                ("📄", "Weitere Seiten", "More pages", &idx.other),
+            ];
+            let q = self.wiki_query.trim().to_lowercase();
             if !q.is_empty() {
-                section_title(ui, &crate::tf!("{} Treffer", "{} results", hits.len()));
-                if hits.is_empty() {
-                    ui.label(RichText::new(t("Keine Seite mit diesem Namen. Enter öffnet sonst den ersten Treffer.", "No page with that name. Enter opens the first result.")).color(pal().muted_fg));
+                let mut found = 0;
+                section_title(ui, t("Treffer", "Results"));
+                for (icon, de, en, pages) in std::iter::once(("👷", "Klassen", "Classes", &idx.classes)).chain(sections) {
+                    let hits: Vec<&String> = pages.iter().filter(|p| p.to_lowercase().contains(&q)).collect();
+                    if hits.is_empty() {
+                        continue;
+                    }
+                    found += hits.len();
+                    ui.label(RichText::new(format!("{icon}  {}", if is_english() { en } else { de })).small().color(c.muted_fg));
+                    self.wiki_chips(ui, &hits);
+                    ui.add_space(8.0);
                 }
-                for (section, p) in &hits {
-                    ui.horizontal(|ui| {
-                        if tab_button(ui, &format!("{p}  ↗"), false).clicked() {
-                            library::open_url(&nexus::wiki_url(&format!("Rogue Core:{p}")));
-                        }
-                        ui.label(RichText::new(*section).small().color(pal().muted_fg));
-                    });
+                if found == 0 {
+                    ui.label(RichText::new(t("Keine Seite mit diesem Namen.", "No page with that name.")).color(c.muted_fg));
                 }
                 return;
             }
+            // Classes as big tiles with their icons from the wiki.
+            section_title(ui, t("👷  Klassen", "👷  Classes"));
+            let classes = idx.classes.clone();
+            grid(ui, classes.len(), 172.0, 150.0, |ui, i| {
+                let name = &classes[i];
+                let rect = ui.max_rect();
+                let resp = ui.interact(rect, ui.id().with(("class", i)), Sense::click());
+                card_frame(ui, rect, &resp);
+                let img = egui::Rect::from_center_size(rect.center() - vec2(0.0, 14.0), vec2(84.0, 84.0));
+                let icon = format!("https://deeprockgalactic.wiki.gg/wiki/Special:FilePath/Icon_Character_{name}.png");
+                match self.thumb(&icon) {
+                    Some(tex) => {
+                        egui::Image::new(egui::load::SizedTexture::from_handle(&tex)).paint_at(ui, img);
+                    }
+                    None => {
+                        ui.painter().circle_filled(img.center(), 38.0, c.secondary);
+                    }
+                }
+                ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 22.0), egui::Align2::CENTER_CENTER, name, egui::FontId::new(15.0, semibold()), c.fg);
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.open_wiki(name);
+                }
+            });
+            ui.add_space(14.0);
             for (icon, de, en, pages) in sections {
                 if pages.is_empty() {
                     continue;
                 }
-                let title = format!("{icon}  {}  ·  {}", if is_english() { en } else { de }, pages.len());
-                let open = de != "Weitere Seiten";
-                card(ui, 14, |ui| {
-                    egui::CollapsingHeader::new(RichText::new(title).size(15.0).family(semibold()).color(pal().fg)).id_salt(de).default_open(open).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            for p in pages {
-                                if outline_button(ui, p).on_hover_text(t("Im Wiki öffnen ↗", "Open in wiki ↗")).clicked() {
-                                    library::open_url(&nexus::wiki_url(&format!("Rogue Core:{p}")));
-                                }
-                            }
-                        });
+                let more = de == "Weitere Seiten";
+                card(ui, 16, |ui| {
+                    ui.horizontal(|ui| {
+                        let (bar, _) = ui.allocate_exact_size(vec2(4.0, 22.0), Sense::hover());
+                        ui.painter().rect_filled(bar, CornerRadius::same(2), c.primary);
+                        ui.label(RichText::new(format!("{icon}  {}", if is_english() { en } else { de })).size(17.0).family(semibold()).color(c.fg));
+                        pill(ui, &pages.len().to_string(), c.secondary, c.muted_fg);
                     });
+                    ui.add_space(8.0);
+                    let refs: Vec<&String> = pages.iter().collect();
+                    if more {
+                        egui::CollapsingHeader::new(RichText::new(t("Anzeigen", "Show")).color(c.muted_fg)).id_salt("wiki-more").show(ui, |ui| self.wiki_chips(ui, &refs));
+                    } else {
+                        self.wiki_chips(ui, &refs);
+                    }
                 });
-                ui.add_space(10.0);
+                ui.add_space(12.0);
             }
         });
+    }
+
+    fn wiki_chips(&mut self, ui: &mut Ui, pages: &[&String]) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for p in pages {
+                if outline_button(ui, p).clicked() {
+                    self.open_wiki(p);
+                }
+            }
+        });
+    }
+
+    /// A wiki page in the app's own browser view; the view itself is placed by `place_webview`.
+    fn page_wiki_view(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if outline_button(ui, t("⬅ Wiki-Übersicht", "⬅ Wiki overview")).clicked() {
+                self.page = Page::Wiki;
+            }
+            let title = self.wiki_url.rsplit('/').next().unwrap_or("").replace('_', " ").replace("Rogue Core:", "").replace("%22", "\"");
+            ui.label(RichText::new(title).size(18.0).family(semibold()).color(pal().fg));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if outline_button(ui, t("Im Browser öffnen ↗", "Open in browser ↗")).clicked() {
+                    let url = self.webview.as_ref().and_then(|v| v.url().ok()).unwrap_or_else(|| self.wiki_url.clone());
+                    library::open_url(&url);
+                }
+            });
+        });
+        ui.add_space(10.0);
+        let rect = ui.available_rect_before_wrap();
+        ui.allocate_rect(rect, Sense::hover());
+        ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), pal().card);
+        match &self.webview_err {
+            Some(e) => {
+                let msg = crate::tf!("Die Seite kann hier nicht angezeigt werden ({}). Öffne sie im Browser.", "This page can't be shown here ({}). Open it in your browser.", e);
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(14.0), pal().muted_fg);
+            }
+            None => {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, t("Lädt…", "Loading…"), egui::FontId::proportional(14.0), pal().muted_fg);
+                self.webview_rect = Some(rect);
+            }
+        }
+    }
+
+    /// Creates the browser view on first use, keeps it on the wiki page's area, and hides it elsewhere.
+    fn place_webview(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let Some(rect) = self.webview_rect.filter(|_| self.mode == Mode::Normal) else {
+            if let Some(v) = &self.webview {
+                let _ = v.set_visible(false);
+            }
+            self.webview_bounds = None;
+            return;
+        };
+        let ppp = ctx.pixels_per_point();
+        let bounds = wry::Rect {
+            position: wry::dpi::PhysicalPosition::new((rect.left() * ppp) as i32, (rect.top() * ppp) as i32).into(),
+            size: wry::dpi::PhysicalSize::new((rect.width() * ppp) as u32, (rect.height() * ppp) as u32).into(),
+        };
+        if self.webview.is_none() {
+            let web_ctx = self.web_ctx.get_or_insert_with(|| wry::WebContext::new(Some(self.lib.data_dir.join("webview"))));
+            let built = wry::WebViewBuilder::new_with_web_context(web_ctx)
+                .with_url(&self.wiki_url)
+                .with_bounds(bounds)
+                .with_background_color((17, 15, 14, 255))
+                .build_as_child(frame);
+            match built {
+                Ok(v) => {
+                    self.webview = Some(v);
+                    self.wiki_loaded = self.wiki_url.clone();
+                    self.webview_bounds = Some(rect);
+                }
+                Err(e) => {
+                    self.webview_err = Some(e.to_string());
+                    return;
+                }
+            }
+        }
+        let Some(v) = &self.webview else { return };
+        if self.webview_bounds != Some(rect) {
+            let _ = v.set_bounds(bounds);
+            self.webview_bounds = Some(rect);
+        }
+        let _ = v.set_visible(true);
+        if self.wiki_loaded != self.wiki_url {
+            let _ = v.load_url(&self.wiki_url);
+            self.wiki_loaded = self.wiki_url.clone();
+        }
     }
 
     fn save_backup_dir(&self) -> PathBuf {
@@ -2176,8 +2353,9 @@ impl eframe::App for App {
         pal().bg.to_normalized_gamma_f32()
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.frame += 1;
+        self.webview_rect = None;
         self.poll();
         self.track_window(ctx);
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
@@ -2224,8 +2402,10 @@ impl eframe::App for App {
                 Page::Settings => self.page_settings(ui),
                 Page::Wiki => self.page_wiki(ui),
                 Page::SaveEditor => self.page_save(ui),
+                Page::WikiView => self.page_wiki_view(ui),
             }
         });
+        self.place_webview(ctx, frame);
         if self.page != self.last_page {
             self.back_stack.push(self.last_page);
             if self.back_stack.len() > 50 {
@@ -2252,7 +2432,7 @@ impl eframe::App for App {
             Mode::Screenshot => {
                 ctx.request_repaint();
                 // Take it after 120 frames, or later while a page is still loading its list (at most ~10 s).
-                let loading = self.page == Page::Wiki && matches!(self.wiki_results, Some(None));
+                let loading = (self.page == Page::Wiki && matches!(self.wiki_results, Some(None))) || self.thumbs.values().any(|t| matches!(t, Thumb::Loading));
                 let since = *self.shot_after.get_or_insert(ctx.input(|i| i.time));
                 if self.frame >= 120 && !self.shot_taken && (!loading || ctx.input(|i| i.time) - since > 10.0) {
                     self.shot_taken = true;

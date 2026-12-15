@@ -6,6 +6,13 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icon.png");
     let ico = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("assets").join("app.ico");
     image::save_buffer(&ico, &icon_rgba(256), 256, 256, image::ColorType::Rgba8).expect("write icon");
+    // The in-app wiki (WebView2) needs WebView2Loader.dll next to the .exe, or the app won't start.
+    println!("cargo:rerun-if-changed=assets/WebView2Loader.dll");
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let profile = std::env::var("PROFILE").unwrap_or_default();
+    if let Some(profile_dir) = out.ancestors().find(|p| p.file_name().is_some_and(|n| n == profile.as_str())) {
+        let _ = std::fs::copy(ico.with_file_name("WebView2Loader.dll"), profile_dir.join("WebView2Loader.dll"));
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("gnu") {
         return;
     }

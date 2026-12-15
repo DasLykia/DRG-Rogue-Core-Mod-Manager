@@ -48,6 +48,7 @@ if ($LASTEXITCODE) { throw 'cargo build failed' }
 if (Test-Path publish) { Remove-Item publish -Recurse -Force }
 New-Item -ItemType Directory publish | Out-Null
 Copy-Item target\release\core-mod-manager.exe publish\
+Copy-Item assets\WebView2Loader.dll publish\  # the in-app wiki needs it next to the .exe
 
 if (Test-Path Releases) { Remove-Item Releases -Recurse -Force }
 # The previous release lets vpk make a small delta update (fails harmlessly for the first release).
