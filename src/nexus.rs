@@ -385,6 +385,35 @@ pub struct WikiIndex {
     pub equipment: Vec<String>,
     pub creatures: Vec<String>,
     pub other: Vec<String>,
+    /// Picture address per page title, for weapons, equipment and enemies that have one.
+    pub icons: std::collections::HashMap<String, String>,
+}
+
+/// Image file titles ("File:…") shown on a wiki page.
+fn wiki_images(page: &str) -> Result<Vec<String>, String> {
+    let v = wiki_get(&[("action", "query"), ("prop", "images"), ("imlimit", "500"), ("titles", page)])?;
+    Ok(v["query"]["pages"].as_object().into_iter().flat_map(|m| m.values()).flat_map(|p| p["images"].as_array().cloned().unwrap_or_default()).map(|i| s(&i["title"])).collect())
+}
+
+/// Letters and digits of a file or page name, without the words the wiki adds to file names.
+fn icon_key(name: &str) -> String {
+    let mut n = name.to_lowercase();
+    n = n.trim_start_matches("file:").rsplit_once('.').map_or(n.clone(), |(a, _)| a.to_string());
+    for noise in ["icon ", " simple", " simplified", " simpple", "rogue core ", "rogure core ", "rc ", " render", "(transparent)", " transparent", "throwable ", "-bg remover", " bg removed"] {
+        n = n.replace(noise, " ");
+    }
+    n.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// The best picture for a page: same name first, else a name that contains the other (4+ letters).
+/// `files` come in order of preference.
+pub fn pick_icon<'a>(page: &str, files: &'a [String]) -> Option<&'a String> {
+    let k = icon_key(page);
+    let keys: Vec<String> = files.iter().map(|f| icon_key(f)).collect();
+    if let Some(i) = keys.iter().position(|f| *f == k) {
+        return Some(&files[i]);
+    }
+    keys.iter().position(|f| f.len().min(k.len()) >= 4 && (f.contains(&k) || k.contains(f.as_str()))).map(|i| &files[i])
 }
 
 const WIKI_API: &str = "https://deeprockgalactic.wiki.gg/api.php";
@@ -422,7 +451,18 @@ pub fn wiki_index() -> Result<WikiIndex, String> {
         }
     }
     let (main, equip, creatures) = (wiki_links("Rogue_Core:Main")?, wiki_links("Rogue_Core:Equipment")?, wiki_links("Rogue_Core:Creatures")?);
-    Ok(group_wiki(&all, &main, &equip, &creatures))
+    let mut idx = group_wiki(&all, &main, &equip, &creatures);
+    // Pictures are a nice-to-have: without them the page still works.
+    let mut files: Vec<String> = [wiki_images("Rogue_Core:Equipment"), wiki_images("Rogue_Core:Creatures")].into_iter().flatten().flatten().filter(|f| f.ends_with(".png")).collect();
+    // Big renders first, then the small "Icon … Simple" pictures as the fallback.
+    files.sort_by_key(|f| f.starts_with("File:Icon ") && f.contains(" Simple"));
+    for page in idx.equipment.iter().chain(&idx.creatures) {
+        if let Some(f) = pick_icon(page, &files) {
+            let name = f.trim_start_matches("File:").replace(' ', "_");
+            idx.icons.insert(page.clone(), format!("https://deeprockgalactic.wiki.gg/wiki/Special:FilePath/{}", name.replace('"', "%22")));
+        }
+    }
+    Ok(idx)
 }
 
 /// Sorts page titles into sections; drafts, sandboxes and old alpha notes are left out.
@@ -592,12 +632,24 @@ mod tests {
         assert_eq!(patch_name("HOT FIX: RC:EA:03.00.01").as_deref(), Some("EA 03.00.01"));
         assert_eq!(patch_name("Rogue Core’s FREE WEEKEND is here"), None);
         let p = |v: &[&str]| v.iter().map(|x| format!("{WIKI_NS}{x}")).collect::<Vec<_>>();
+        let files: Vec<String> = ["File:Icon Flare Gun Simple.png", "File:Icon Flare.png", "File:Icon Bolt-Tec \"Decker\" SMG Simple.png", "File:Corespawn Bruiser.png", "File:Icon LOK-1 Simple.png"].map(String::from).to_vec();
+        assert_eq!(pick_icon("Flare", &files).map(String::as_str), Some("File:Icon Flare.png"));
+        assert_eq!(pick_icon("Flare Gun", &files).map(String::as_str), Some("File:Icon Flare Gun Simple.png"));
+        assert_eq!(pick_icon("\"Decker\" SMG", &files).map(String::as_str), Some("File:Icon Bolt-Tec \"Decker\" SMG Simple.png"));
+        assert_eq!(pick_icon("Core Spawn Bruiser", &files).map(String::as_str), Some("File:Corespawn Bruiser.png"));
+        assert_eq!(pick_icon("LOK-1 Smart Rifle", &files).map(String::as_str), Some("File:Icon LOK-1 Simple.png"));
+        assert_eq!(pick_icon("Combat Pickaxe", &files), None);
         // With CMM_LIVE=1 this also checks the live wiki.
         if std::env::var("CMM_LIVE").is_ok() {
             let live = wiki_index().unwrap();
             println!("classes={:?}\nbasics={}\nequipment={}\ncreatures={}\nother={:?}", live.classes, live.basics.len(), live.equipment.len(), live.creatures.len(), live.other);
             assert_eq!(live.classes.len(), 5);
             assert!(live.equipment.len() > 30 && live.creatures.len() > 15);
+            let missing: Vec<&String> = live.equipment.iter().chain(&live.creatures).filter(|p| !live.icons.contains_key(*p)).collect();
+            println!("icons={} missing={missing:?}", live.icons.len());
+            for p in ["Trident D.E.S", "\"Decker\" SMG", "Core Spawn Bruiser"] {
+                println!("{p} -> {:?}", live.icons.get(p));
+            }
         }
         let idx = group_wiki(&p(&["Falconer", "Missions", "\"Decker\" SMG", "Boomtick", "Cave Vine", "Core Spawn/wip", "Alpha 3", "Main"]), &p(&["Missions", "Falconer"]), &p(&["\"Decker\" SMG"]), &p(&["Boomtick"]));
         assert_eq!((idx.classes, idx.basics, idx.equipment, idx.creatures, idx.other), (vec!["Falconer".into()], vec!["Missions".into()], vec!["\"Decker\" SMG".into()], vec!["Boomtick".into()], vec!["Cave Vine".to_string()]));

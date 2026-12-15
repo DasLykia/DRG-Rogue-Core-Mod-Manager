@@ -179,6 +179,7 @@ struct App {
     webview_bounds: Option<egui::Rect>,
     wiki_url: String,
     wiki_loaded: String,
+    wiki_focus: bool,
     /// Latest public game patch (Steam), once fetched.
     patch: Option<nexus::GamePatch>,
     /// Store filter: 0 all, 1 current, 2 possibly outdated.
@@ -314,6 +315,7 @@ impl App {
             webview_bounds: None,
             wiki_url: nexus::WIKI_MAIN.into(),
             wiki_loaded: String::new(),
+            wiki_focus: false,
             patch: None,
             store_fresh: 0,
             files: HashMap::new(),
@@ -357,6 +359,10 @@ impl App {
                 "settings" => app.page = Page::Settings,
                 "wiki" => app.page = Page::Wiki,
                 "wikiview" => app.open_wiki("Falconer"),
+                d if d.starts_with("wiki:") => {
+                    app.page = Page::Wiki;
+                    app.wiki_query = d[5..].to_string();
+                }
                 "save" => app.page = Page::SaveEditor,
                 d => {
                     if let Some(id) = d.strip_prefix("detail:").and_then(|x| x.parse().ok()) {
@@ -477,7 +483,8 @@ impl App {
                     Some(b)
                 });
                 let img = bytes.and_then(|b| image::load_from_memory(&b).ok()).map(|i| {
-                    let i = i.thumbnail(640, 640).to_rgba8();
+                    let i = trim_transparent(i.to_rgba8());
+                    let i = image::DynamicImage::ImageRgba8(i).thumbnail(640, 640).to_rgba8();
                     egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw())
                 });
                 let _ = tx.send(Msg::Thumb(url, img));
@@ -1857,6 +1864,10 @@ impl App {
                             .font(egui::FontId::proportional(16.0))
                             .margin(Margin::symmetric(12, 10)),
                     );
+                    // Ready to type as soon as the wiki opens.
+                    if std::mem::take(&mut self.wiki_focus) {
+                        r.request_focus();
+                    }
                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         let q = self.wiki_query.trim().to_lowercase();
                         let first = idx.as_ref().and_then(|i| [&i.classes, &i.basics, &i.equipment, &i.creatures, &i.other].into_iter().flatten().find(|p| p.to_lowercase().contains(&q)).cloned());
@@ -1889,8 +1900,14 @@ impl App {
                         continue;
                     }
                     found += hits.len();
-                    ui.label(RichText::new(format!("{icon}  {}", if is_english() { en } else { de })).small().color(c.muted_fg));
-                    self.wiki_chips(ui, &hits);
+                    ui.label(RichText::new(format!("{icon}  {}", if is_english() { en } else { de })).color(c.muted_fg));
+                    ui.add_space(4.0);
+                    let hits: Vec<String> = hits.into_iter().cloned().collect();
+                    let icons: Vec<Option<String>> = hits
+                        .iter()
+                        .map(|p| if idx.classes.contains(p) { Some(format!("https://deeprockgalactic.wiki.gg/wiki/Special:FilePath/Icon_Character_{p}.png")) } else { idx.icons.get(p).cloned() })
+                        .collect();
+                    self.wiki_tiles(ui, &hits, &icons, 150.0, 124.0, 60.0);
                     ui.add_space(8.0);
                 }
                 if found == 0 {
@@ -1900,27 +1917,8 @@ impl App {
             }
             // Classes as big tiles with their icons from the wiki.
             section_title(ui, t("👷  Klassen", "👷  Classes"));
-            let classes = idx.classes.clone();
-            grid(ui, classes.len(), 172.0, 150.0, |ui, i| {
-                let name = &classes[i];
-                let rect = ui.max_rect();
-                let resp = ui.interact(rect, ui.id().with(("class", i)), Sense::click());
-                card_frame(ui, rect, &resp);
-                let img = egui::Rect::from_center_size(rect.center() - vec2(0.0, 14.0), vec2(84.0, 84.0));
-                let icon = format!("https://deeprockgalactic.wiki.gg/wiki/Special:FilePath/Icon_Character_{name}.png");
-                match self.thumb(&icon) {
-                    Some(tex) => {
-                        egui::Image::new(egui::load::SizedTexture::from_handle(&tex)).paint_at(ui, img);
-                    }
-                    None => {
-                        ui.painter().circle_filled(img.center(), 38.0, c.secondary);
-                    }
-                }
-                ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 22.0), egui::Align2::CENTER_CENTER, name, egui::FontId::new(15.0, semibold()), c.fg);
-                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.open_wiki(name);
-                }
-            });
+            let icons: Vec<Option<String>> = idx.classes.iter().map(|n| Some(format!("https://deeprockgalactic.wiki.gg/wiki/Special:FilePath/Icon_Character_{n}.png"))).collect();
+            self.wiki_tiles(ui, &idx.classes, &icons, 172.0, 150.0, 84.0);
             ui.add_space(14.0);
             for (icon, de, en, pages) in sections {
                 if pages.is_empty() {
@@ -1936,13 +1934,49 @@ impl App {
                     });
                     ui.add_space(8.0);
                     let refs: Vec<&String> = pages.iter().collect();
-                    if more {
+                    if de == "Waffen & Ausrüstung" || de == "Gegner" {
+                        let icons: Vec<Option<String>> = pages.iter().map(|p| idx.icons.get(p).cloned()).collect();
+                        self.wiki_tiles(ui, pages, &icons, 150.0, 124.0, 60.0);
+                    } else if more {
                         egui::CollapsingHeader::new(RichText::new(t("Anzeigen", "Show")).color(c.muted_fg)).id_salt("wiki-more").show(ui, |ui| self.wiki_chips(ui, &refs));
                     } else {
                         self.wiki_chips(ui, &refs);
                     }
                 });
                 ui.add_space(12.0);
+            }
+        });
+    }
+
+    /// Pages as tiles with their picture from the wiki (initials while it loads or if there is none).
+    fn wiki_tiles(&mut self, ui: &mut Ui, pages: &[String], icons: &[Option<String>], w: f32, h: f32, img: f32) {
+        let c = pal();
+        grid(ui, pages.len(), w, h, |ui, i| {
+            let name = &pages[i];
+            let rect = ui.max_rect();
+            let resp = ui.interact(rect, ui.id().with(("wiki-tile", name)), Sense::click());
+            card_frame(ui, rect, &resp);
+            let area = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 12.0 + img / 2.0), vec2(img, img));
+            match icons.get(i).cloned().flatten().and_then(|u| self.thumb(&u)) {
+                Some(tex) => {
+                    // Keep the picture's shape inside the square.
+                    let [tw, th] = tex.size();
+                    let scale = (img / tw as f32).min(img / th as f32);
+                    let r = egui::Rect::from_center_size(area.center(), vec2(tw as f32 * scale, th as f32 * scale));
+                    egui::Image::new(egui::load::SizedTexture::from_handle(&tex)).paint_at(ui, r);
+                }
+                None => {
+                    ui.painter().circle_filled(area.center(), img * 0.42, c.secondary);
+                    let initials: String = name.split_whitespace().filter_map(|w| w.trim_matches('"').chars().next()).take(2).collect::<String>().to_uppercase();
+                    ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, initials, egui::FontId::proportional(img * 0.32), c.secondary_fg);
+                }
+            }
+            let text = egui::Rect::from_min_max(egui::pos2(rect.left() + 6.0, area.bottom() + 4.0), egui::pos2(rect.right() - 6.0, rect.bottom() - 4.0));
+            let galley = ui.painter().layout(name.clone(), egui::FontId::new(13.0, semibold()), c.fg, text.width());
+            let pos = egui::pos2(text.center().x - galley.size().x / 2.0, text.top() + (text.height() - galley.size().y).max(0.0) / 2.0);
+            ui.painter().galley(pos, galley, c.fg);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name).clicked() {
+                self.open_wiki(name);
             }
         });
     }
@@ -1992,8 +2026,10 @@ impl App {
     /// Creates the browser view on first use, keeps it on the wiki page's area, and hides it elsewhere.
     fn place_webview(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let Some(rect) = self.webview_rect.filter(|_| self.mode == Mode::Normal) else {
-            if let Some(v) = &self.webview {
+            if let (Some(v), Some(_)) = (&self.webview, self.webview_bounds) {
                 let _ = v.set_visible(false);
+                // A hidden browser view keeps the keyboard otherwise, and nothing in the app could be typed into.
+                let _ = v.focus_parent();
             }
             self.webview_bounds = None;
             return;
@@ -2284,6 +2320,21 @@ impl App {
     }
 }
 
+/// Cuts away fully transparent borders (wiki icons sit small in a big empty canvas).
+fn trim_transparent(img: image::RgbaImage) -> image::RgbaImage {
+    let (w, h) = img.dimensions();
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for (x, y, p) in img.enumerate_pixels() {
+        if p[3] > 8 {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    if x1 < x0 || (x0 == 0 && y0 == 0 && x1 == w - 1 && y1 == h - 1) {
+        return img;
+    }
+    image::imageops::crop_imm(&img, x0, y0, x1 - x0 + 1, y1 - y0 + 1).to_image()
+}
+
 fn toggle_maximized(ctx: &egui::Context) {
     let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
@@ -2381,6 +2432,7 @@ impl eframe::App for App {
         // Each page fades and slides in briefly when it opens.
         let now = ctx.input(|i| i.time);
         if self.page != self.shown_page {
+            self.wiki_focus = self.page == Page::Wiki;
             self.shown_page = self.page;
             self.page_since = now;
         }
