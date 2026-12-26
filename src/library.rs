@@ -101,6 +101,14 @@ impl Library {
         }
     }
 
+    /// When a mod's first file in the Paks folder was last written (on or off), as unix seconds.
+    pub fn file_time(&self, m: &InstalledMod) -> Option<u64> {
+        let dir = self.paks_dir()?;
+        let name = m.files.first()?;
+        let meta = fs::metadata(dir.join(name)).or_else(|_| fs::metadata(dir.join(format!("{name}{OFF}")))).ok()?;
+        meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+    }
+
     pub fn paks_dir(&self) -> Option<PathBuf> {
         if self.settings.game_dir.is_empty() {
             return None;

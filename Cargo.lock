@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "core-mod-manager"
-version = "2026.11.26"
+version = "2026.12.26"
 dependencies = [
  "eframe",
  "image",

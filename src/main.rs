@@ -5,6 +5,8 @@ mod library;
 mod nexus;
 mod ui;
 mod save;
+mod cosmetics;
+mod enhancements;
 mod updater;
 
 use eframe::egui::{self, vec2, Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Ui};
@@ -23,8 +25,12 @@ const IPC_PORT: u16 = 47813;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Page {
     SaveEditor,
+    /// The game's own run history, read from the save.
+    Runs,
     /// A wiki page shown inside the app (address in wiki_url).
     WikiView,
+    /// A wiki page in short, read through the wiki's API (title in wiki_title).
+    WikiArticle,
     Wiki,
     Library,
     Store,
@@ -68,6 +74,9 @@ enum Msg {
     DlDone(u64, Result<PathBuf, String>),
     Ipc(String),
     Wiki(Result<nexus::WikiIndex, String>),
+    WikiArticle(String, Result<nexus::WikiArticle, String>),
+    /// A mouse side button pressed inside the browser view (true: back).
+    Nav(bool),
     Patch(Result<nexus::GamePatch, String>),
     Files(Result<HashMap<u32, Vec<NexusFile>>, String>),
     AppUpdate(Result<Option<velopack::UpdateInfo>, String>),
@@ -167,7 +176,19 @@ struct App {
     /// Save editor: what the save holds now (None: not read yet), and the chosen changes.
     save_sum: Option<Result<save::Summary, String>>,
     save_levels: Vec<u32>,
-    save_cos: bool,
+    save_asc: Vec<u32>,
+    save_merits: u64,
+    save_chips: u64,
+    /// Claimed trophies chosen (BiomeIndex, boss ID); None when the save has no trophy wall.
+    save_troph: Option<Vec<(i64, String)>>,
+    /// Cosmetic node ids chosen per sheet; None when the save has no cosmetics data.
+    save_cos: Option<[Vec<i32>; 2]>,
+    save_sheet: usize,
+    cos_tex: [Option<egui::TextureHandle>; 2],
+    /// Enhancement nodes chosen in the tree.
+    save_enh_nodes: Vec<i32>,
+    runs: Option<Result<Vec<save::Run>, String>>,
+    run_open: Option<usize>,
     save_enh: bool,
     shot_after: Option<f64>,
     shot_taken: bool,
@@ -178,6 +199,8 @@ struct App {
     webview_rect: Option<egui::Rect>,
     webview_bounds: Option<egui::Rect>,
     wiki_url: String,
+    wiki_title: String,
+    wiki_articles: HashMap<String, Option<Result<nexus::WikiArticle, String>>>,
     wiki_loaded: String,
     wiki_focus: bool,
     /// Latest public game patch (Steam), once fetched.
@@ -197,6 +220,11 @@ struct App {
     win: Option<winstate::WinState>,
     win_saved: Option<winstate::WinState>,
     win_changed_at: f64,
+}
+
+/// Every trophy on the wall: each boss in each biome.
+fn all_trophies() -> Vec<(i64, String)> {
+    (0..save::BIOMES.len() as i64).flat_map(|b| save::BOSSES.iter().map(move |x| (b, x.0.to_string()))).collect()
 }
 
 fn main() -> eframe::Result<()> {
@@ -224,7 +252,8 @@ fn main() -> eframe::Result<()> {
         vp = vp.with_inner_size([s.w, s.h]).with_position([s.x, s.y]).with_maximized(s.maximized);
     }
     if mode != Mode::Normal {
-        vp = vp.with_active(false);
+        // --tall: a long window, to check pages further down.
+        vp = vp.with_active(false).with_inner_size([1280.0, if args.iter().any(|a| a == "--tall") { 1900.0 } else { 800.0 }]);
         #[cfg(windows)]
         {
             vp = vp.with_window_level(egui::WindowLevel::AlwaysOnBottom);
@@ -304,7 +333,16 @@ impl App {
             wiki_results: None,
             save_sum: None,
             save_levels: Vec::new(),
-            save_cos: false,
+            save_asc: Vec::new(),
+            save_merits: 0,
+            save_chips: 0,
+            save_troph: None,
+            save_cos: None,
+            save_sheet: 0,
+            cos_tex: [None, None],
+            save_enh_nodes: Vec::new(),
+            runs: None,
+            run_open: None,
             save_enh: false,
             shot_after: None,
             shot_taken: false,
@@ -314,6 +352,8 @@ impl App {
             webview_rect: None,
             webview_bounds: None,
             wiki_url: nexus::WIKI_MAIN.into(),
+            wiki_title: String::new(),
+            wiki_articles: HashMap::new(),
             wiki_loaded: String::new(),
             wiki_focus: false,
             patch: None,
@@ -364,7 +404,14 @@ impl App {
                     app.wiki_query = d[5..].to_string();
                 }
                 "save" => app.page = Page::SaveEditor,
+                "runs" => {
+                    app.page = Page::Runs;
+                    app.run_open = Some(0);
+                }
                 d => {
+                    if let Some(w) = d.strip_prefix("article:") {
+                        app.open_wiki(w);
+                    }
                     if let Some(id) = d.strip_prefix("detail:").and_then(|x| x.parse().ok()) {
                         app.open_detail(id);
                     }
@@ -550,6 +597,11 @@ impl App {
                 }
                 Msg::DlDone(id, r) => self.finish_download(id, r),
                 Msg::Wiki(r) => self.wiki_results = Some(Some(r)),
+                Msg::WikiArticle(title, r) => {
+                    self.wiki_articles.insert(title, Some(r));
+                }
+                Msg::Nav(true) => self.go_back(),
+                Msg::Nav(false) => self.go_forward(),
                 Msg::Patch(r) => self.patch = r.ok(),
                 Msg::AppUpdate(r) => match r {
                     Ok(Some(u)) => {
@@ -741,6 +793,23 @@ impl App {
     fn link_local_mods(&mut self) {
         let Some(store) = &self.store else { return };
         let mut changed = false;
+        // Undo links a looser name match once made: a local mod keeps its Nexus page only while
+        // its own file (or UE4SS folder) name is that page's name.
+        for m in self.lib.mods.iter_mut().filter(|m| m.nexus_id.is_some() && (m.key.starts_with("local-") || m.key.starts_with("ue4ss-"))) {
+            let pak = m.files.first().and_then(|f| f.rsplit_once('.')).map(|x| library::pretty_name(x.0)).unwrap_or_default();
+            let key_stem = library::pretty_name(m.key.split_once('-').map_or("", |x| x.1));
+            let own: Vec<String> = [pak, key_stem, library::pretty_name(&m.ue4ss)].into_iter().filter(|n| !n.is_empty()).collect();
+            let page = store.iter().find(|s| Some(s.id) == m.nexus_id);
+            if !own.is_empty() && page.is_some_and(|s| own.iter().all(|n| name_key(n) != name_key(&s.name))) {
+                let ue4ss = !m.ue4ss.is_empty();
+                m.nexus_id = None;
+                m.name = own[0].clone();
+                m.author = "Lokal gefunden".into();
+                m.thumb.clear();
+                m.category = if ue4ss { "UE4SS" } else { "Lokal" }.into();
+                changed = true;
+            }
+        }
         for m in self.lib.mods.iter_mut().filter(|m| m.nexus_id.is_none() && (m.key.starts_with("local-") || m.key.starts_with("ue4ss-"))) {
             let key = name_key(&m.name);
             if let Some(s) = store.iter().find(|s| !key.is_empty() && name_key(&s.name) == key) {
@@ -970,6 +1039,7 @@ impl App {
                 ui.add_space(12.0);
                 nav_group(ui, t("Spiel", "Game"));
                 self.nav_item(ui, "💾", t("Spielstand", "Save file"), Page::SaveEditor, None);
+                self.nav_item(ui, "📜", t("Run-Verlauf", "Run history"), Page::Runs, None);
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     if let Some(v) = self.app_update.as_ref().map(|u| u.TargetFullRelease.Version.clone()) {
                         let label = if self.app_updating { t("⏳ Update wird installiert…", "⏳ Installing update…").to_string() } else { crate::tf!("⬆ App-Update {}", "⬆ App update {}", v) };
@@ -992,7 +1062,7 @@ impl App {
     }
 
     fn nav_item(&mut self, ui: &mut Ui, icon: &str, label: &str, page: Page, badge: Option<String>) {
-        let active = self.page == page || (page == Page::Store && matches!(self.page, Page::Detail(_))) || (page == Page::Wiki && self.page == Page::WikiView);
+        let active = self.page == page || (page == Page::Store && matches!(self.page, Page::Detail(_))) || (page == Page::Wiki && matches!(self.page, Page::WikiView | Page::WikiArticle));
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
         let c = pal();
         let a = ui.ctx().animate_bool_with_time(resp.id.with("a"), active, 0.18);
@@ -1378,6 +1448,23 @@ impl App {
                 Some(Ok((desc, files))) => {
                     section_title(ui, t("Dateien", "Files"));
                     let premium = self.user.as_ref().map_or(false, |u| u.is_premium);
+                    // The installed file: by its id; for mods added by hand by the version in its
+                    // record or pak name; else by when its pak was built: a file goes up on Nexus
+                    // after its pak is made, so it's the first upload from then on.
+                    let installed_id = installed.as_ref().and_then(|i| {
+                        let shown = |f: &&NexusFile| f.category != "ARCHIVED";
+                        i.file_id
+                            .or_else(|| {
+                                let v = Some(i.version.clone()).filter(|v| !v.is_empty()).or_else(|| i.files.iter().find_map(|n| nexus::version_in_name(n)))?;
+                                files.iter().filter(shown).filter(|f| !f.version.is_empty() && nexus::same_version(&f.version, &v)).max_by_key(|f| f.date).map(|f| f.id)
+                            })
+                            .or_else(|| {
+                                let built = self.lib.file_time(i)?;
+                                files.iter().filter(shown).filter(|f| f.date + 3600 >= built).min_by_key(|f| f.date).map(|f| f.id)
+                            })
+                    });
+                    let installed_date = installed_id.and_then(|id| files.iter().find(|f| f.id == id)).map(|f| f.date);
+                    let newest_date = files.iter().filter(|f| f.category != "ARCHIVED").map(|f| f.date).max().unwrap_or(0);
                     for f in files.iter().filter(|f| f.category != "ARCHIVED") {
                         card(ui, 12, |ui| {
                             ui.horizontal(|ui| {
@@ -1388,8 +1475,6 @@ impl App {
                                         let is_update = installed.as_ref().and_then(|i| self.pending(i)).map_or(false, |u| u.id == f.id);
                                         if is_update {
                                             pill(ui, t("⬆ Update für dich", "⬆ Update for you"), pal().primary, pal().primary_fg);
-                                        } else if installed.as_ref().map_or(false, |i| i.file_id == Some(f.id)) {
-                                            pill(ui, t("✔ Installiert", "✔ Installed"), FRESH, on(FRESH));
                                         }
                                     });
                                     ui.label(RichText::new(format!("Version {} · {}", if f.version.is_empty() { "–" } else { &f.version }, fmt_size(f.size))).small().color(pal().muted_fg));
@@ -1398,10 +1483,29 @@ impl App {
                                     }
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let current = installed.as_ref().map_or(false, |i| i.file_id == Some(f.id));
-                                    let label = if current { t("Neu installieren", "Reinstall") } else if premium { t("⬇ Herunterladen & installieren", "⬇ Download & install") } else { t("⬇ Herunterladen", "⬇ Download") };
-                                    if primary_button(ui, label).clicked() {
-                                        self.request_download(id, f);
+                                    if installed_id == Some(f.id) {
+                                        // The installed version: a badge instead of a download button.
+                                        if outline_button(ui, t("Neu installieren", "Reinstall")).clicked() {
+                                            self.request_download(id, f);
+                                        }
+                                        pill(ui, t("✔ Installiert", "✔ Installed"), FRESH, on(FRESH));
+                                    } else {
+                                        // Only the newest file is offered as the update.
+                                        let newer = installed_date.is_some_and(|d| f.date > d && f.date == newest_date);
+                                        let label = if newer {
+                                            t("⬆ Auf diese Version updaten", "⬆ Update to this version")
+                                        } else if installed.is_some() {
+                                            t("⬇ Diese Version installieren", "⬇ Install this version")
+                                        } else if premium {
+                                            t("⬇ Herunterladen & installieren", "⬇ Download & install")
+                                        } else {
+                                            t("⬇ Herunterladen", "⬇ Download")
+                                        };
+                                        let is_newest = newer || installed.as_ref().and_then(|i| self.pending(i)).map_or(false, |u| u.id == f.id);
+                                        let clicked = if is_newest || installed.is_none() { primary_button(ui, label).clicked() } else { outline_button(ui, label).clicked() };
+                                        if clicked {
+                                            self.request_download(id, f);
+                                        }
                                     }
                                 });
                             });
@@ -1803,7 +1907,272 @@ impl App {
     /// Shows a wiki page (title in the Rogue Core namespace, or a full address) inside the app.
     fn open_wiki(&mut self, page: &str) {
         self.wiki_url = if page.starts_with("https://") { page.to_string() } else { nexus::wiki_url(&format!("Rogue Core:{page}")) };
-        self.page = Page::WikiView;
+        if page.starts_with("https://") || page == "Main" {
+            self.page = Page::WikiView;
+            return;
+        }
+        // Pages open as a short summary first; the full page is one click away.
+        self.wiki_title = page.to_string();
+        self.page = Page::WikiArticle;
+        if !matches!(self.wiki_articles.get(page), Some(Some(Ok(_))) | Some(None)) {
+            self.wiki_articles.insert(page.to_string(), None);
+            let p = page.to_string();
+            self.spawn(move || Msg::WikiArticle(p.clone(), nexus::wiki_article(&p)));
+        }
+    }
+
+    fn page_wiki_article(&mut self, ui: &mut Ui) {
+        let c = pal();
+        let title = self.wiki_title.clone();
+        ui.horizontal(|ui| {
+            if outline_button(ui, t("⬅ Wiki-Übersicht", "⬅ Wiki overview")).clicked() {
+                self.page = Page::Wiki;
+            }
+            ui.label(RichText::new(&title).size(20.0).family(semibold()).color(c.fg));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if outline_button(ui, t("Im Browser ↗", "In browser ↗")).clicked() {
+                    library::open_url(&self.wiki_url);
+                }
+                if primary_button(ui, t("📖 Ganze Seite öffnen", "📖 Open full page")).clicked() {
+                    self.page = Page::WikiView;
+                }
+            });
+        });
+        ui.add_space(12.0);
+        let a = match self.wiki_articles.get(&title).cloned() {
+            Some(Some(Ok(a))) => a,
+            Some(Some(Err(e))) => {
+                notice(ui, &crate::tf!("Seite nicht ladbar: {}", "Couldn't load the page: {}", e), pal().destructive);
+                return;
+            }
+            _ => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(t("Lädt…", "Loading…")).color(c.muted_fg));
+                });
+                return;
+            }
+        };
+        // A colour per kind of value, so the important numbers stand out at a glance.
+        let tint = |k: &str| {
+            let k = k.to_lowercase();
+            let has = |w: &[&str]| w.iter().any(|x| k.contains(x));
+            if has(&["damage", "attack", "bonus"]) {
+                Color32::from_rgb(240, 96, 80)
+            } else if has(&["ammo", "clip", "magazine", "carried", "amount", "pellet", "bomblet"]) {
+                Color32::from_rgb(240, 190, 70)
+            } else if has(&["rate", "reload", "speed", "duration", "time"]) {
+                Color32::from_rgb(90, 170, 250)
+            } else if has(&["health", "armor", "armour"]) {
+                Color32::from_rgb(80, 200, 120)
+            } else if has(&["type", "family", "slot", "class"]) {
+                Color32::from_rgb(190, 130, 250)
+            } else {
+                c.primary
+            }
+        };
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            card(ui, 18, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_top(|ui| {
+                    if let Some(tex) = a.image.as_deref().and_then(|u| self.thumb(u)) {
+                        let [tw, th] = tex.size();
+                        let s = (260.0 / tw as f32).min(170.0 / th as f32);
+                        let (r, _) = ui.allocate_exact_size(vec2(260.0, 170.0), Sense::hover());
+                        ui.painter().rect_filled(r, CornerRadius::same(10), lerp_color(c.card, c.primary, 0.06));
+                        egui::Image::new(egui::load::SizedTexture::from_handle(&tex)).paint_at(ui, egui::Rect::from_center_size(r.center(), vec2(tw as f32 * s, th as f32 * s)));
+                        ui.add_space(18.0);
+                    }
+                    let w = ui.available_width();
+                    ui.vertical(|ui| {
+                        // Without a width the stat tiles never wrap.
+                        ui.set_max_width(w);
+                        if let Some(q) = &a.quote {
+                            ui.label(RichText::new(shorten(q, 220)).italics().color(c.muted_fg)).on_hover_text(q);
+                            ui.add_space(10.0);
+                        }
+                        // Stats as small coloured tiles.
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                            for (k, v) in &a.facts {
+                                let col = tint(k);
+                                let mut kc = k.chars();
+                                let k: String = kc.next().map(|f| f.to_uppercase().chain(kc).collect()).unwrap_or_default();
+                                // One widget per tile (a Frame here would shrink instead of wrapping).
+                                let mut job = egui::text::LayoutJob::default();
+                                job.append(&format!("{k}\n"), 0.0, egui::TextFormat::simple(egui::FontId::proportional(11.0), c.muted_fg));
+                                job.append(v, 0.0, egui::TextFormat::simple(egui::FontId::new(16.0, semibold()), col));
+                                ui.add(egui::Button::new(job).fill(lerp_color(c.card, col, 0.14)).stroke(Stroke::new(1.0f32, lerp_color(c.border, col, 0.5))).corner_radius(CornerRadius::same(8)).sense(Sense::hover()));
+                            }
+                        });
+                    });
+                });
+            });
+            ui.add_space(12.0);
+            // The intro, then each section in its own card (long lists like voice lines start folded).
+            let mut sections: Vec<(Option<String>, Vec<nexus::WikiBlock>)> = vec![(None, Vec::new())];
+            for b in &a.blocks {
+                match b {
+                    nexus::WikiBlock::Heading(h) => sections.push((Some(h.clone()), Vec::new())),
+                    b => sections.last_mut().unwrap().1.push(b.clone()),
+                }
+            }
+            for (k, (head, blocks)) in sections.iter().enumerate() {
+                match head {
+                    None => self.wiki_blocks(ui, blocks, &a.icons),
+                    Some(h) => {
+                        let open = !["voice", "trivia", "history", "patch", "update", "bugs"].iter().any(|w| h.to_lowercase().contains(w));
+                        card(ui, 14, |ui| {
+                            ui.set_width(ui.available_width());
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(&nexus::without_icons(h), 0.0, egui::TextFormat::simple(egui::FontId::new(17.0, semibold()), c.primary));
+                            egui::CollapsingHeader::new(job).id_salt(("wiki-sec", &title, k)).default_open(open && !blocks.is_empty()).show(ui, |ui| {
+                                self.wiki_icon_row(ui, h, &a.icons, 34.0);
+                                self.wiki_blocks(ui, blocks, &a.icons);
+                            });
+                        });
+                    }
+                }
+                ui.add_space(10.0);
+            }
+            if a.blocks.is_empty() {
+                ui.label(RichText::new(t("Zu dieser Seite gibt es noch keinen Text – die ganze Seite zeigt eventuell Tabellen.", "No text on this page yet – the full page may have tables.")).color(c.muted_fg));
+            }
+        });
+    }
+
+    /// The pictures behind a text's `⟦icon⟧` markers, in a row.
+    fn wiki_icon_row(&mut self, ui: &mut Ui, s: &str, icons: &HashMap<String, String>, px: f32) {
+        let texs: Vec<egui::TextureHandle> = nexus::icon_names(s).filter_map(|n| icons.get(n)).filter_map(|u| self.thumb(&u.clone())).collect();
+        if texs.is_empty() {
+            return;
+        }
+        ui.horizontal(|ui| {
+            for tex in texs {
+                let [w, h] = tex.size();
+                let s = (px / w as f32).min(px / h as f32);
+                ui.add(egui::Image::new(egui::load::SizedTexture::new(tex.id(), vec2(w as f32 * s, h as f32 * s))));
+            }
+        });
+    }
+
+    /// Wiki text word by word: numbers like "+5" or "35%" in green, elements ("fire", "stun"…)
+    /// in their colour with their icon, and the page's own `⟦icon⟧` pictures in place.
+    fn wiki_text(&mut self, ui: &mut Ui, s: &str, size: f32, base: Color32, bold: bool, icons: &HashMap<String, String>) {
+        let green = Color32::from_rgb(42, 200, 120);
+        let font = if bold { egui::FontId::new(size, semibold()) } else { egui::FontId::proportional(size) };
+        let s = s.replace('⟦', " ⟦").replace('⟧', "⟧ ");
+        let w = ui.available_width();
+        ui.horizontal_wrapped(|ui| {
+            ui.set_max_width(w);
+            ui.spacing_mut().item_spacing = vec2(size * 0.28, 2.0);
+            let icon = |me: &mut Self, ui: &mut Ui, url: String| {
+                if let Some(tex) = me.thumb(&url) {
+                    let [tw, th] = tex.size();
+                    let k = (size * 1.25) / tw.max(th) as f32;
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(tex.id(), vec2(tw as f32 * k, th as f32 * k))));
+                }
+            };
+            for word in s.split_whitespace() {
+                if let Some(name) = word.strip_prefix('⟦').and_then(|x| x.strip_suffix('⟧')) {
+                    if let Some(u) = icons.get(name) {
+                        icon(self, ui, u.clone());
+                    }
+                    continue;
+                }
+                let num = word.chars().any(|ch| ch.is_ascii_digit()) && (word.starts_with(['+', '-', '×', 'x']) || word.starts_with(|ch: char| ch.is_ascii_digit()));
+                let color = match nexus::element(word) {
+                    Some((rgb, file)) => {
+                        if !file.is_empty() {
+                            icon(self, ui, nexus::file_url(file));
+                        }
+                        Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                    }
+                    None if num => green,
+                    None => base,
+                };
+                ui.label(RichText::new(word).font(font.clone()).color(color));
+            }
+        });
+    }
+
+    /// Wiki text, tables, lists and pictures.
+    fn wiki_blocks(&mut self, ui: &mut Ui, blocks: &[nexus::WikiBlock], icons: &HashMap<String, String>) {
+        let c = pal();
+        let green = Color32::from_rgb(42, 200, 120);
+        let text = |me: &mut Self, ui: &mut Ui, s: &str, size: f32, base: Color32, bold: bool| me.wiki_text(ui, s, size, base, bold, icons);
+        let mut i = 0;
+        while i < blocks.len() {
+            match &blocks[i] {
+                nexus::WikiBlock::Heading(_) => {}
+                nexus::WikiBlock::Text(s) => {
+                    text(self, ui, s, 15.0, c.fg, false);
+                    ui.add_space(6.0);
+                }
+                nexus::WikiBlock::Bullet(_) => {
+                    // A run of short bullets shows as chips, long ones as a list.
+                    let run: Vec<&String> = blocks[i..].iter().map_while(|b| if let nexus::WikiBlock::Bullet(s) = b { Some(s) } else { None }).collect();
+                    i += run.len() - 1;
+                    if run.iter().all(|s| s.chars().count() < 48) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            for s in &run {
+                                ui.add(egui::Button::new(RichText::new(nexus::without_icons(s)).color(green)).fill(lerp_color(c.card, green, 0.16)).stroke(Stroke::NONE).corner_radius(CornerRadius::same(6)).sense(Sense::hover()));
+                            }
+                        });
+                    } else {
+                        for s in &run {
+                            text(self, ui, &format!("•  {s}"), 14.0, c.fg, false);
+                        }
+                    }
+                    ui.add_space(6.0);
+                }
+                nexus::WikiBlock::Table(rows) => {
+                    let cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+                    let w = (ui.available_width() - 12.0 * cols as f32) / cols as f32;
+                    egui::Frame::new().stroke(Stroke::new(1.0f32, c.border)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(8)).show(ui, |ui| {
+                        egui::Grid::new(ui.id().with(("wiki-table", i))).striped(true).min_col_width(w).max_col_width(w).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
+                            for (r, row) in rows.iter().enumerate() {
+                                // A one-cell row in a wider table is a title.
+                                let title = row.len() == 1 && cols > 1;
+                                for cell in row {
+                                    ui.vertical(|ui| {
+                                        // Grid cells don't limit their width themselves; text wraps at this.
+                                        ui.set_max_width(w);
+                                        self.wiki_icon_row(ui, cell, icons, 30.0);
+                                        text(self, ui, &nexus::without_icons(cell), if title { 16.0 } else { 14.0 }, if r == 0 || title { c.primary } else { c.fg }, r == 0 || title);
+                                    });
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+                nexus::WikiBlock::Images(pics) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                        for (url, caption) in pics {
+                            let tex = self.thumb(url);
+                            ui.allocate_ui(vec2(220.0, 180.0), |ui| {
+                                ui.vertical(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(vec2(220.0, 140.0), Sense::hover());
+                                    ui.painter().rect_filled(r, CornerRadius::same(8), lerp_color(c.card, c.primary, 0.05));
+                                    if let Some(tex) = tex {
+                                        let [tw, th] = tex.size();
+                                        let s = (210.0 / tw as f32).min(130.0 / th as f32);
+                                        egui::Image::new(egui::load::SizedTexture::from_handle(&tex)).paint_at(ui, egui::Rect::from_center_size(r.center(), vec2(tw as f32 * s, th as f32 * s)));
+                                    }
+                                    ui.label(RichText::new(shorten(caption, 60)).small().color(c.muted_fg));
+                                });
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            }
+            i += 1;
+        }
     }
 
     fn page_wiki(&mut self, ui: &mut Ui) {
@@ -1934,7 +2303,26 @@ impl App {
                     });
                     ui.add_space(8.0);
                     let refs: Vec<&String> = pages.iter().collect();
-                    if de == "Waffen & Ausrüstung" || de == "Gegner" {
+                    if de == "Waffen & Ausrüstung" && !idx.gear.is_empty() {
+                        // The wiki's own groups, then whatever isn't in one.
+                        let rest: Vec<String> = pages.iter().filter(|p| !idx.gear.iter().any(|(_, g)| g.contains(p))).cloned().collect();
+                        for (head, group) in idx.gear.iter().map(|(h, g)| (h.as_str(), g)).chain((!rest.is_empty()).then_some(("More", &rest))) {
+                            let name = match head {
+                                "Weapons" => t("Waffen", "Weapons"),
+                                "Support Tools" => t("Unterstützung", "Support tools"),
+                                "Grenades" => t("Granaten", "Grenades"),
+                                "Common Tools" => t("Standardwerkzeuge", "Common tools"),
+                                "Robots" => t("Roboter", "Robots"),
+                                "More" => t("Weitere", "More"),
+                                h => h,
+                            };
+                            ui.label(RichText::new(format!("{name}  ·  {}", group.len())).family(semibold()).color(c.muted_fg));
+                            ui.add_space(4.0);
+                            let icons: Vec<Option<String>> = group.iter().map(|p| idx.icons.get(p).cloned()).collect();
+                            self.wiki_tiles(ui, group, &icons, 150.0, 124.0, 60.0);
+                            ui.add_space(10.0);
+                        }
+                    } else if de == "Waffen & Ausrüstung" || de == "Gegner" {
                         let icons: Vec<Option<String>> = pages.iter().map(|p| idx.icons.get(p).cloned()).collect();
                         self.wiki_tiles(ui, pages, &icons, 150.0, 124.0, 60.0);
                     } else if more {
@@ -2041,8 +2429,15 @@ impl App {
         };
         if self.webview.is_none() {
             let web_ctx = self.web_ctx.get_or_insert_with(|| wry::WebContext::new(Some(self.lib.data_dir.join("webview"))));
+            let (tx, ectx) = (self.tx.clone(), self.ctx.clone());
             let built = wry::WebViewBuilder::new_with_web_context(web_ctx)
                 .with_url(&self.wiki_url)
+                // The browser view takes the mouse's side buttons; hand them to the app's back/forward.
+                .with_initialization_script("for (const t of ['mousedown','mouseup']) window.addEventListener(t, e => { if (e.button === 3 || e.button === 4) { e.preventDefault(); e.stopPropagation(); if (t === 'mouseup') window.ipc.postMessage(e.button === 3 ? 'back' : 'forward'); } }, true);")
+                .with_ipc_handler(move |req| {
+                    let _ = tx.send(Msg::Nav(req.body() == "back"));
+                    ectx.request_repaint();
+                })
                 .with_bounds(bounds)
                 .with_background_color((17, 15, 14, 255))
                 .build_as_child(frame);
@@ -2080,8 +2475,13 @@ impl App {
             .and_then(|p| save::load(&p));
         if let Ok(s) = &r {
             self.save_levels = s.classes.iter().map(|c| save::level_for_xp(c.xp)).collect();
+            self.save_asc = s.classes.iter().map(|c| c.ascensions).collect();
+            self.save_merits = s.merits.unwrap_or(0);
+            self.save_chips = s.chips.unwrap_or(0);
+            self.save_enh_nodes = s.enhancements.clone();
+            self.save_troph = s.trophies.clone();
+            self.save_cos = s.cosmetics.clone();
         }
-        self.save_cos = false;
         self.save_enh = false;
         self.save_sum = Some(r);
     }
@@ -2107,7 +2507,12 @@ impl App {
             }
             None => return,
         };
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let mut area = egui::ScrollArea::vertical().auto_shrink(false);
+        // Screenshots of further-down parts: --scroll <px>.
+        if let Some(y) = std::env::args().skip_while(|a| a != "--scroll").nth(1).and_then(|y| y.parse().ok()).filter(|_| self.mode == Mode::Screenshot) {
+            area = area.vertical_scroll_offset(y);
+        }
+        area.show(ui, |ui| {
             notice(ui, t("Spiel vorher schließen. Vor jedem Speichern legt die App eine Sicherung an; unten lässt sie sich zurückspielen. Auf öffentlichen Servern auf eigene Verantwortung.", "Close the game first. The app backs the save up before every change; you can put it back below. Use on public lobbies at your own risk."), pal().secondary);
             ui.add_space(10.0);
             card(ui, 16, |ui| {
@@ -2118,48 +2523,81 @@ impl App {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if primary_button(ui, t("Auswählen", "Select")).clicked() {
-                            self.save_cos = true;
+                            if self.save_cos.is_some() {
+                                self.save_cos = Some([save::sheet_ids(0), save::sheet_ids(1)]);
+                            }
                             self.save_enh = true;
-                            self.save_levels = sum.classes.iter().map(|c| save::max_level(c.ascensions)).collect();
+                            self.save_levels = self.save_asc.iter().map(|a| save::max_level(*a)).collect();
+                            if self.save_troph.is_some() {
+                                self.save_troph = Some(all_trophies());
+                            }
                         }
                     });
                 });
             });
             ui.add_space(10.0);
             settings_card(ui, t("Freischalten", "Unlock"), |ui| {
-                let cos = match sum.cosmetics {
-                    Some([a, b]) => crate::tf!("Jetzt: Blatt 1 {}/{}, Blatt 2 {}/{}", "Now: sheet 1 {}/{}, sheet 2 {}/{}", a, save::SHEETS[0].1.len(), b, save::SHEETS[1].1.len()),
-                    None => t("Noch keine Kosmetik-Daten im Spielstand.", "No cosmetics data in the save yet.").into(),
-                };
-                setting_row(ui, t("Alle Kosmetik", "All cosmetics"), &cos, |ui| {
-                    toggle(ui, &mut self.save_cos);
-                });
-                let enh = crate::tf!("Jetzt: {}/{} gekauft", "Now: {}/{} bought", sum.enhancements, save::ENHANCEMENT_NODES.len());
+                let enh = crate::tf!("Jetzt: {}/{} gekauft", "Now: {}/{} bought", sum.enhancements.len(), save::ENHANCEMENT_NODES.len());
                 setting_row(ui, t("Alle Verbesserungen", "All enhancements"), &enh, |ui| {
                     toggle(ui, &mut self.save_enh);
                 });
+                match sum.merits {
+                    Some(m) => setting_row(ui, t("Merits", "Merits"), &crate::tf!("Jetzt: {}", "Now: {}", m), |ui| {
+                        ui.add(egui::DragValue::new(&mut self.save_merits).range(0..=9_999_999).speed(50));
+                    }),
+                    None => setting_row(ui, t("Merits", "Merits"), t("Noch keine Merits im Spielstand – spiele einmal eine Runde.", "No merits in the save yet – play one run first."), |_| {}),
+                }
+                match sum.chips {
+                    Some(m) => setting_row(ui, t("Verbesserungs-Chips", "Enhancement chips"), &crate::tf!("Jetzt: {} · damit schaltest du im Spiel einzelne Verbesserungen selbst frei", "Now: {} · unlock single enhancements yourself in the game with them", m), |ui| {
+                        ui.add(egui::DragValue::new(&mut self.save_chips).range(0..=999_999).speed(1));
+                    }),
+                    None => setting_row(ui, t("Verbesserungs-Chips", "Enhancement chips"), t("Noch keine Chips im Spielstand – spiele einmal eine Runde.", "No chips in the save yet – play one run first."), |_| {}),
+                }
             });
-            settings_card(ui, t("Klassen leveln", "Level classes"), |ui| {
-                ui.label(RichText::new(t("Höchstlevel hängt vom Aufstieg ab (15 bis 30).", "The highest level depends on ascension (15 to 30).")).small().color(pal().muted_fg));
+            settings_card(ui, t("Klassen: Level und Aufstieg", "Classes: level and ascension"), |ui| {
+                ui.label(RichText::new(t("Das Höchstlevel hängt vom Aufstieg ab (0–15 Aufstiege, Level 15 bis 30).", "The highest level depends on ascension (0–15 ascensions, level 15 to 30).")).small().color(pal().muted_fg));
                 ui.add_space(6.0);
                 for (i, c) in sum.classes.iter().enumerate() {
                     let now = save::level_for_xp(c.xp);
-                    let max = save::max_level(c.ascensions);
-                    let desc = crate::tf!("Level {} · Aufstieg {} · max. {}", "Level {} · ascension {} · max {}", now, c.ascensions, max);
+                    let desc = crate::tf!("Jetzt: Level {} · Aufstieg {}", "Now: level {} · ascension {}", now, c.ascensions);
                     setting_row(ui, c.name, &desc, |ui| {
+                        let max = save::max_level(self.save_asc[i]);
                         if outline_button(ui, "Max").clicked() {
                             self.save_levels[i] = max;
                         }
-                        ui.add(egui::Slider::new(&mut self.save_levels[i], 1..=max));
+                        ui.add(egui::Slider::new(&mut self.save_levels[i], 1..=max).text(t("Level", "Level")));
+                        ui.add_space(8.0);
+                        if ui.add(egui::Slider::new(&mut self.save_asc[i], 0..=15).text(t("Aufstieg", "Ascension"))).changed() {
+                            self.save_levels[i] = self.save_levels[i].min(save::max_level(self.save_asc[i]));
+                        }
                     });
                 }
             });
+            self.enhancement_card(ui, &sum);
+            self.cosmetics_card(ui, &sum);
+            self.trophy_card(ui, &sum);
             let levels: Vec<Option<u32>> = sum.classes.iter().zip(&self.save_levels).map(|(c, l)| (*l != save::level_for_xp(c.xp)).then_some(*l)).collect();
-            let changes = self.save_cos || self.save_enh || levels.iter().any(Option::is_some);
+            let ascensions: Vec<Option<u32>> = sum.classes.iter().zip(&self.save_asc).map(|(c, a)| (*a != c.ascensions).then_some(*a)).collect();
+            let merits = (sum.merits.is_some() && Some(self.save_merits) != sum.merits).then_some(self.save_merits);
+            let sorted = |c: &Option<[Vec<i32>; 2]>| c.clone().map(|mut c| c.each_mut().map(|v| { v.sort(); v.clone() }));
+            let cosmetics = (sorted(&self.save_cos) != sorted(&sum.cosmetics)).then(|| self.save_cos.clone()).flatten();
+            let chips = (sum.chips.is_some() && Some(self.save_chips) != sum.chips).then_some(self.save_chips);
+            let set = |v: &Option<Vec<(i64, String)>>| v.clone().map(|mut v| {
+                v.sort();
+                v.dedup();
+                v
+            });
+            let trophies = (set(&self.save_troph) != set(&sum.trophies)).then(|| self.save_troph.clone()).flatten();
+            let mut a = self.save_enh_nodes.clone();
+            let mut b = sum.enhancements.clone();
+            a.sort();
+            b.sort();
+            let enh_nodes = (a != b).then_some(a);
+            let changes = cosmetics.is_some() || self.save_enh || enh_nodes.is_some() || merits.is_some() || chips.is_some() || trophies.is_some() || levels.iter().chain(&ascensions).any(Option::is_some);
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(changes, |ui| {
                     if primary_button(ui, t("💾 Änderungen speichern", "💾 Save changes")).clicked() {
-                        let plan = save::Plan { all_cosmetics: self.save_cos, all_enhancements: self.save_enh, levels };
+                        let plan = save::Plan { cosmetics, all_enhancements: self.save_enh, enh_nodes, levels, ascensions, merits, chips, trophies };
                         match save::write(&sum.path, &self.save_backup_dir(), &plan) {
                             Ok(_) => {
                                 self.toast(t("Spielstand gespeichert (Sicherung angelegt)", "Save written (backup made)"), false);
@@ -2201,6 +2639,603 @@ impl App {
                     }
                 }
             });
+        });
+    }
+
+    fn page_runs(&mut self, ui: &mut Ui) {
+        if self.runs.is_none() {
+            self.runs = Some(save::find(&self.lib.settings.game_dir).ok_or_else(|| t("Kein Spielstand gefunden – ist der Spielordner richtig?", "No save found – is the game folder right?").to_string()).and_then(|p| save::runs(&p)));
+        }
+        self.page_header(ui, t("Run-Verlauf", "Run history"), None, t("Deine letzten Runs – direkt aus dem Spielstand", "Your recent runs – straight from the save"), |s, ui| {
+            if outline_button(ui, t("🔄 Neu laden", "🔄 Reload")).clicked() {
+                s.runs = None;
+            }
+        });
+        let runs = match self.runs.clone() {
+            Some(Ok(r)) => r,
+            Some(Err(e)) => {
+                notice(ui, &e, pal().destructive);
+                return;
+            }
+            None => return,
+        };
+        if runs.is_empty() {
+            empty_state(ui, t("Noch keine Runs", "No runs yet"), t("Spiel einen Run – danach erscheint er hier.", "Play a run – it shows up here afterwards."));
+            return;
+        }
+        let c = pal();
+        let (green, red) = (Color32::from_rgb(70, 200, 120), Color32::from_rgb(235, 90, 80));
+        let time = |s: i64| format!("{}:{:02}", s / 60, s % 60);
+        let class_icon = |n: &str| format!("https://deeprockgalactic.wiki.gg/wiki/Special:FilePath/Icon_Character_{n}.png");
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            // Totals across the runs as big tiles.
+            let wins = runs.iter().filter(|r| r.success).count();
+            let mut fav: Vec<(&str, usize)> = save::CLASSES.iter().map(|(_, n)| (*n, runs.iter().filter(|r| r.class == *n).count())).collect();
+            fav.sort_by(|a, b| b.1.cmp(&a.1));
+            let tiles = [
+                (t("Runs", "Runs"), runs.len().to_string(), c.primary),
+                (t("Geschafft", "Won"), format!("{} %", wins * 100 / runs.len()), green),
+                (t("Kills", "Kills"), short_num(runs.iter().map(|r| r.kills.max(0) as u64).sum()), red),
+                (t("Spielzeit", "Play time"), format!("{} h {} min", runs.iter().map(|r| r.secs).sum::<i64>() / 3600, runs.iter().map(|r| r.secs).sum::<i64>() / 60 % 60), Color32::from_rgb(90, 170, 250)),
+                (t("Lieblingsklasse", "Favourite class"), fav[0].0.to_string(), Color32::from_rgb(190, 130, 250)),
+            ];
+            grid(ui, tiles.len(), 190.0, 84.0, |ui, i| {
+                let (label, value, col) = &tiles[i];
+                let r = ui.max_rect();
+                ui.painter().rect(r, CornerRadius::same(12), lerp_color(c.card, *col, 0.10), Stroke::new(1.0f32, lerp_color(c.border, *col, 0.45)), egui::StrokeKind::Inside);
+                ui.painter().text(r.left_top() + vec2(14.0, 14.0), egui::Align2::LEFT_TOP, *label, egui::FontId::proportional(12.0), c.muted_fg);
+                ui.painter().text(r.left_bottom() + vec2(14.0, -14.0), egui::Align2::LEFT_BOTTOM, value, egui::FontId::new(24.0, semibold()), *col);
+            });
+            ui.add_space(14.0);
+            let now = ui.input(|i| i.time);
+            for (k, run) in runs.iter().enumerate() {
+                let col = if run.success { green } else { red };
+                // Cards fade and slide in one after another when the page opens.
+                let appear = ((now - self.page_since - k.min(12) as f64 * 0.045) / 0.3).clamp(0.0, 1.0) as f32;
+                if appear < 1.0 {
+                    ui.ctx().request_repaint();
+                }
+                let id = egui::Id::new(("run-card", k));
+                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, self.run_open == Some(k));
+                let openness = state.openness(ui.ctx());
+                ui.add_space((1.0 - appear) * 14.0);
+                let resp = ui.scope(|ui| {
+                    ui.set_opacity(appear);
+                    egui::Frame::new()
+                    .fill(c.card)
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin { left: 20, right: 16, top: 12, bottom: 12 })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            // Class picture on a soft disc in the result's colour.
+                            let (disc, _) = ui.allocate_exact_size(vec2(60.0, 60.0), Sense::hover());
+                            ui.painter().circle_filled(disc.center(), 29.0, lerp_color(c.card, col, 0.14));
+                            if let Some(tex) = self.thumb(&class_icon(&run.class)) {
+                                let [tw, th] = tex.size();
+                                let s = 50.0 / tw.max(th) as f32;
+                                egui::Image::new(egui::load::SizedTexture::from_handle(&tex)).paint_at(ui, egui::Rect::from_center_size(disc.center(), vec2(tw as f32 * s, th as f32 * s)));
+                            }
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(if run.success { t("✔ Geschafft", "✔ Won") } else { t("✖ Gescheitert", "✖ Failed") }).size(17.0).family(semibold()).color(col));
+                                    ui.label(RichText::new(format!("{} · {}", run.class, fmt_date(&run.date))).color(c.muted_fg));
+                                });
+                                ui.horizontal(|ui| {
+                                    for (txt, chip) in [(&run.difficulty, Color32::from_rgb(240, 190, 70)), (&run.hazard, red), (&run.depth, Color32::from_rgb(90, 170, 250))] {
+                                        if !txt.is_empty() {
+                                            pill(ui, txt, lerp_color(c.card, chip, 0.18), chip);
+                                        }
+                                    }
+                                    if run.players.len() > 1 {
+                                        pill(ui, &crate::tf!("{} Spieler", "{} players", run.players.len()), c.secondary, c.secondary_fg);
+                                    }
+                                });
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                // A chevron that turns as the card opens.
+                                let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                                egui::collapsing_header::paint_default_icon(ui, openness, &resp.with_new_rect(r));
+                                ui.add_space(8.0);
+                                for (label, value) in [
+                                    (t("Tode", "Deaths"), run.deaths.to_string()),
+                                    (t("Schaden", "Damage"), short_num(run.damage as u64)),
+                                    (t("Kills", "Kills"), run.kills.to_string()),
+                                    (t("Stufen", "Stages"), run.stages.to_string()),
+                                    (t("Zeit", "Time"), time(run.secs)),
+                                ] {
+                                    ui.add_space(18.0);
+                                    // One label per stat (nested layouts get squeezed here).
+                                    let mut job = egui::text::LayoutJob::default();
+                                    job.append(&format!("{label}\n"), 0.0, egui::TextFormat::simple(egui::FontId::proportional(11.0), c.muted_fg));
+                                    job.append(&value, 0.0, egui::TextFormat::simple(egui::FontId::new(17.0, semibold()), c.fg));
+                                    ui.label(job);
+                                }
+                            });
+                        });
+                        // The details slide open (egui animates the height).
+                        state.show_body_unindented(ui, |ui| {
+                            ui.add_space(10.0);
+                            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                            ui.painter().rect_filled(line, 0.0, c.border);
+                            ui.add_space(10.0);
+                            self.run_details(ui, run);
+                        });
+                    })
+                    .response
+                });
+                let r = resp.inner.rect;
+                // Border and left strip, brighter while the pointer is over the card.
+                let hover = ui.ctx().animate_bool_with_time(id.with("hover"), ui.rect_contains_pointer(r), 0.15);
+                let glow = (hover * 0.5 + openness * 0.4).min(1.0);
+                ui.painter().rect_stroke(r, CornerRadius::same(14), Stroke::new(1.0 + glow, lerp_color(c.border, col, glow).gamma_multiply(appear)), egui::StrokeKind::Inside);
+                ui.painter().rect_filled(egui::Rect::from_min_size(r.min, vec2(5.0, r.height())), CornerRadius { nw: 14, sw: 14, ne: 0, se: 0 }, col.gamma_multiply(appear));
+                // Clicks on the header row only, so the details stay usable.
+                let head = egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, r.min.y + 84.0));
+                if ui.interact(head, id.with("click"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    state.toggle(ui);
+                }
+                state.store(ui.ctx());
+                ui.add_space(10.0);
+            }
+        });
+    }
+
+    /// Every player's numbers side by side, painted as one table: kills and damage with bars
+    /// against the team's best, the save's owner highlighted, a crown on the top damage dealer.
+    fn run_team(&mut self, ui: &mut Ui, run: &save::Run) {
+        let c = pal();
+        let w = ui.available_width();
+        let red = Color32::from_rgb(235, 90, 80);
+        let gold = Color32::from_rgb(240, 190, 70);
+        let blue = Color32::from_rgb(90, 170, 250);
+        let max_k = run.players.iter().map(|p| p.kills).max().unwrap_or(1).max(1) as f32;
+        let max_d = run.players.iter().map(|p| p.damage).fold(1.0, f64::max) as f32;
+        let mvp = (run.players.len() > 1).then(|| run.players.iter().enumerate().max_by(|a, b| a.1.damage.total_cmp(&b.1.damage)).map(|x| x.0)).flatten();
+        // Column starts as a share of the width.
+        let cols: [(&str, f32); 8] = [
+            (t("Spieler", "Player"), 0.0),
+            (t("Level", "Level"), 0.30),
+            (t("Kills", "Kills"), 0.38),
+            (t("Schaden", "Damage"), 0.53),
+            (t("Belebt", "Revives"), 0.70),
+            (t("Tode", "Deaths"), 0.78),
+            (t("Mineralien", "Minerals"), 0.85),
+            (t("Geheilt", "Healed"), 0.93),
+        ];
+        let (head, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
+        for (label, x) in cols {
+            ui.painter().text(head.left_center() + vec2(12.0 + x * (w - 24.0), 0.0), egui::Align2::LEFT_CENTER, label.to_uppercase(), egui::FontId::proportional(10.5), c.muted_fg);
+        }
+        ui.add_space(2.0);
+        for (i, p) in run.players.iter().enumerate() {
+            let (row, resp) = ui.allocate_exact_size(vec2(w, 46.0), Sense::hover());
+            let hover = ui.ctx().animate_bool_with_time(ui.id().with(("team-row", i)), resp.hovered(), 0.12);
+            let base = if p.me { lerp_color(c.card, c.primary, 0.12) } else { lerp_color(c.card, c.bg, 0.5) };
+            ui.painter().rect_filled(row, CornerRadius::same(10), lerp_color(base, c.fg, hover * 0.05));
+            if p.me {
+                ui.painter().rect_stroke(row, CornerRadius::same(10), Stroke::new(1.0f32, lerp_color(c.border, c.primary, 0.6)), egui::StrokeKind::Inside);
+            }
+            let x = |share: f32| row.left() + 12.0 + share * (w - 24.0);
+            let cy = row.center().y;
+            if let Some(tex) = self.thumb(&format!("https://deeprockgalactic.wiki.gg/wiki/Special:FilePath/Icon_Character_{}.png", p.class)) {
+                let [tw, th] = tex.size();
+                let s = 32.0 / tw.max(th) as f32;
+                egui::Image::new(egui::load::SizedTexture::from_handle(&tex)).paint_at(ui, egui::Rect::from_center_size(egui::pos2(x(0.0) + 16.0, cy), vec2(tw as f32 * s, th as f32 * s)));
+            }
+            let name = ui.painter().text(egui::pos2(x(0.0) + 42.0, cy - 8.0), egui::Align2::LEFT_CENTER, shorten(&p.name, 22), egui::FontId::new(14.0, semibold()), c.fg);
+            let mut tag_x = name.right() + 6.0;
+            for (on, text, col) in [(mvp == Some(i), "👑 MVP", gold), (p.me, t("DU", "YOU"), c.primary)] {
+                if on {
+                    let g = ui.painter().layout_no_wrap(text.into(), egui::FontId::new(10.0, semibold()), col);
+                    let r = egui::Rect::from_min_size(egui::pos2(tag_x, cy - 16.0), g.size() + vec2(10.0, 4.0));
+                    ui.painter().rect_filled(r, CornerRadius::same(4), lerp_color(c.card, col, 0.22));
+                    ui.painter().galley(r.min + vec2(5.0, 2.0), g, col);
+                    tag_x = r.right() + 4.0;
+                }
+            }
+            ui.painter().text(egui::pos2(x(0.0) + 42.0, cy + 9.0), egui::Align2::LEFT_CENTER, &p.class, egui::FontId::proportional(11.0), c.muted_fg);
+            let num = |ui: &Ui, share: f32, text: String, col: Color32| {
+                ui.painter().text(egui::pos2(x(share), cy - 4.0), egui::Align2::LEFT_CENTER, text, egui::FontId::new(15.0, semibold()), col);
+            };
+            let bar = |ui: &Ui, share: f32, len: f32, frac: f32, col: Color32| {
+                let r = egui::Rect::from_min_size(egui::pos2(x(share), cy + 9.0), vec2(len * (w - 24.0) - 14.0, 5.0));
+                ui.painter().rect_filled(r, CornerRadius::same(3), c.muted);
+                ui.painter().rect_filled(egui::Rect::from_min_size(r.min, vec2(r.width() * frac, r.height())), CornerRadius::same(3), col);
+            };
+            num(ui, 0.30, p.level.to_string(), c.fg);
+            num(ui, 0.38, p.kills.to_string(), red);
+            bar(ui, 0.38, 0.15, p.kills as f32 / max_k, red);
+            num(ui, 0.53, short_num(p.damage as u64), gold);
+            bar(ui, 0.53, 0.17, p.damage as f32 / max_d, gold);
+            num(ui, 0.70, p.revived.to_string(), Color32::from_rgb(70, 200, 120));
+            num(ui, 0.78, p.deaths.to_string(), if p.deaths > 0 { red } else { c.fg });
+            num(ui, 0.85, format!("{:.0}", p.minerals), blue);
+            num(ui, 0.93, format!("{:.0}", p.healed), Color32::from_rgb(70, 200, 120));
+            if !p.cause.is_empty() {
+                resp.on_hover_text(crate::tf!("Todesursache: {}", "Cause of death: {}", p.cause));
+            }
+            ui.add_space(4.0);
+        }
+    }
+
+    /// Damage per type (with element colours and icons), the most hit enemies, and the rest.
+    fn run_details(&mut self, ui: &mut Ui, run: &save::Run) {
+        let c = pal();
+        let bars = |me: &mut Self, ui: &mut Ui, title: &str, rows: &[(String, f64)], colour: &dyn Fn(&str) -> (Color32, String)| {
+            ui.label(RichText::new(title).family(semibold()).color(c.fg));
+            ui.add_space(4.0);
+            let max = rows.first().map_or(1.0, |r| r.1.max(1.0));
+            for (name, v) in rows.iter().take(6) {
+                let (col, icon) = colour(name);
+                ui.horizontal(|ui| {
+                    let (slot, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                    if let Some(tex) = (!icon.is_empty()).then(|| me.thumb(&icon)).flatten() {
+                        egui::Image::new(egui::load::SizedTexture::from_handle(&tex)).paint_at(ui, slot);
+                    }
+                    ui.add_sized(vec2(150.0, 18.0), egui::Label::new(RichText::new(shorten(name, 22)).color(c.fg)).truncate());
+                    let (r, _) = ui.allocate_exact_size(vec2((ui.available_width() - 70.0).max(40.0), 10.0), Sense::hover());
+                    ui.painter().rect_filled(r, CornerRadius::same(5), c.muted);
+                    ui.painter().rect_filled(egui::Rect::from_min_size(r.min, vec2(r.width() * (*v / max) as f32, r.height())), CornerRadius::same(5), col);
+                    ui.label(RichText::new(short_num(*v as u64)).family(semibold()).color(col));
+                });
+            }
+        };
+        let element = |n: &str| match nexus::element(n) {
+            Some((rgb, file)) => (Color32::from_rgb(rgb[0], rgb[1], rgb[2]), if file.is_empty() { String::new() } else { nexus::file_url(file) }),
+            None => (c.primary, String::new()),
+        };
+        let enemy = |_: &str| (Color32::from_rgb(235, 90, 80), String::new());
+        if run.by_type.is_empty() {
+            // The game keeps the damage breakdown only for the player who hosted the run.
+            ui.label(RichText::new(t("Schadensdetails speichert das Spiel nur, wenn du den Run gehostet hast.", "The game keeps the damage breakdown only for runs you hosted.")).small().color(c.muted_fg));
+        } else {
+            ui.columns(2, |cols| {
+                bars(self, &mut cols[0], t("Schaden nach Art", "Damage by type"), &run.by_type, &element);
+                bars(self, &mut cols[1], t("Am meisten getroffen", "Most damage to"), &run.enemies, &enemy);
+            });
+        }
+        ui.add_space(10.0);
+        self.run_team(ui, run);
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            let mut facts = vec![
+                (t("Cooper-Kills", "Cooper kills"), run.cooper_kills.to_string()),
+                (t("Cooper-Schaden", "Cooper damage"), short_num(run.cooper_damage as u64)),
+            ];
+            if !run.cause.is_empty() {
+                facts.push((t("Todesursache", "Cause of death"), run.cause.clone()));
+            }
+            for (k, v) in facts {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(&format!("{k}\n"), 0.0, egui::TextFormat::simple(egui::FontId::proportional(11.0), c.muted_fg));
+                job.append(&v, 0.0, egui::TextFormat::simple(egui::FontId::new(15.0, semibold()), c.fg));
+                ui.add(egui::Button::new(job).fill(c.bg).stroke(Stroke::new(1.0f32, c.border)).corner_radius(CornerRadius::same(8)).sense(Sense::hover()));
+            }
+        });
+    }
+
+    /// The game's enhancement tree, redrawn with its icons: click any enhancement to own it.
+    fn enhancement_card(&mut self, ui: &mut Ui, sum: &save::Summary) {
+        let c = pal();
+        let tree = enhancements::TREE;
+        // The game's icons as the wiki keeps them (a few under another name; three aren't there).
+        let icons: Vec<Option<egui::TextureHandle>> = enhancements::ICON_NAMES
+            .iter()
+            .map(|n| {
+                let n = n.replace("AmmoPounch", "AmmoPouch").replace("SteadyAim", "TriggerDiscipline");
+                self.thumb(&nexus::file_url(&format!("{n}.png")))
+            })
+            .collect();
+        // Tier colours: the higher the tier (and its chip cost), the warmer.
+        let tier = |n: u8| match n {
+            1 => Color32::from_rgb(110, 190, 255),
+            2 => Color32::from_rgb(90, 210, 140),
+            3 => Color32::from_rgb(190, 130, 250),
+            _ => Color32::from_rgb(245, 185, 70),
+        };
+        settings_card(ui, t("Verbesserungsbaum", "Enhancement tree"), |ui| {
+            let all = self.save_enh;
+            let chosen_n = if all { tree.len() } else { self.save_enh_nodes.len() };
+            let cost: u32 = tree.iter().filter(|n| all || self.save_enh_nodes.contains(&n.0)).map(|n| n.5 as u32).sum();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(crate::tf!("{}/{} gewählt · {} Chips", "{}/{} chosen · {} chips", chosen_n, tree.len(), cost)).size(15.0).family(semibold()).color(c.primary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if outline_button(ui, t("Wie im Spielstand", "As in the save")).clicked() {
+                        self.save_enh = false;
+                        self.save_enh_nodes = sum.enhancements.clone();
+                    }
+                    if outline_button(ui, t("Keine", "None")).clicked() {
+                        self.save_enh = false;
+                        self.save_enh_nodes.clear();
+                    }
+                    if outline_button(ui, t("Alle", "All")).clicked() {
+                        self.save_enh = true;
+                    }
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(t("Klicke Verbesserungen an, um sie zu besitzen – ohne Chips und ohne den Weg dorthin. Grüner Punkt = schon im Spielstand. Stufen:", "Click enhancements to own them – no chips, no need to buy the way there. Green dot = already in the save. Tiers:")).small().color(c.muted_fg));
+                for k in 1..=4u8 {
+                    ui.label(RichText::new(format!("● {k}")).small().color(tier(k)));
+                }
+            });
+            ui.add_space(6.0);
+            let (x0, x1) = tree.iter().fold((i32::MAX, i32::MIN), |(a, b), n| (a.min(n.1), b.max(n.1)));
+            let (y0, y1) = tree.iter().fold((i32::MAX, i32::MIN), |(a, b), n| (a.min(n.2), b.max(n.2)));
+            let w = ui.available_width();
+            let scale = ((w - 120.0) / (x1 - x0) as f32).min(0.75);
+            let (rect, _) = ui.allocate_exact_size(vec2(w, (y1 - y0) as f32 * scale + 90.0), Sense::hover());
+            let left = rect.center().x - (x1 - x0) as f32 * scale / 2.0;
+            let pos = |n: &enhancements::Node| egui::pos2(left + (n.1 - x0) as f32 * scale, rect.top() + 34.0 + (n.2 - y0) as f32 * scale);
+            let p = ui.painter_at(rect);
+            let on = |id: i32| all || self.save_enh_nodes.contains(&id);
+            // Links, lit between two chosen enhancements.
+            for n in tree {
+                for l in n.3 {
+                    if let Some(m) = tree.iter().find(|m| m.0 == *l) {
+                        let lit = on(n.0) && on(m.0);
+                        p.line_segment([pos(n), pos(m)], Stroke::new(if lit { 3.0f32 } else { 2.0 }, if lit { lerp_color(c.border, c.primary, 0.7) } else { c.border }));
+                    }
+                }
+            }
+            let side = (scale * 62.0).clamp(28.0, 46.0);
+            let mut clicked = None;
+            for n in tree {
+                let ctr = pos(n);
+                let r = egui::Rect::from_center_size(ctr, vec2(side, side));
+                let resp = ui.interact(r, ui.id().with(("enh", n.0)), Sense::click());
+                let col = tier(n.5);
+                let lit = on(n.0);
+                // A diamond frame like the game's nodes, filled in its tier colour when chosen.
+                let d = side * 0.62;
+                let diamond = vec![ctr + vec2(0.0, -d), ctr + vec2(d, 0.0), ctr + vec2(0.0, d), ctr + vec2(-d, 0.0)];
+                p.add(egui::Shape::convex_polygon(diamond, if lit { lerp_color(c.card, col, 0.35) } else { c.bg }, Stroke::new(if resp.hovered() { 2.5f32 } else { 1.5 }, if lit || resp.hovered() { col } else { lerp_color(c.border, col, 0.35) })));
+                match icons.get(n.7.max(0) as usize).cloned().flatten() {
+                    Some(tex) => {
+                        let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                        p.image(tex.id(), egui::Rect::from_center_size(ctr, vec2(side * 0.62, side * 0.62)), full, if lit { Color32::WHITE } else { Color32::from_gray(90) });
+                    }
+                    None => {
+                        let initials: String = n.4.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect();
+                        p.text(ctr, egui::Align2::CENTER_CENTER, initials, egui::FontId::new(side * 0.3, semibold()), if lit { Color32::WHITE } else { c.muted_fg });
+                    }
+                }
+                if sum.enhancements.contains(&n.0) {
+                    p.circle(ctr + vec2(d * 0.75, -d * 0.75), 4.0, Color32::from_rgb(70, 190, 110), Stroke::new(1.0f32, c.bg));
+                }
+                // Short name and tier under the node.
+                let name: String = n.4.chars().take(14).collect();
+                p.text(ctr + vec2(0.0, d + 3.0), egui::Align2::CENTER_TOP, format!("{name} {}", ["", "I", "II", "III", "IV"][n.5.min(4) as usize]), egui::FontId::proportional(10.0), if lit { c.fg } else { c.muted_fg });
+                let tip = format!("{} – {}\n{}\n{}", n.4, crate::tf!("Stufe {}", "Tier {}", n.5), if n.6.is_empty() { "–" } else { n.6 }, crate::tf!("Kostet im Spiel {} Chip(s)", "Costs {} chip(s) in the game", n.5));
+                if resp.on_hover_text(tip).clicked() {
+                    clicked = Some(n.0);
+                }
+            }
+            if let Some(id) = clicked {
+                if self.save_enh {
+                    // Leaving "all": start from all of them, minus this one.
+                    self.save_enh = false;
+                    self.save_enh_nodes = tree.iter().map(|n| n.0).collect();
+                }
+                match self.save_enh_nodes.iter().position(|x| *x == id) {
+                    Some(i) => {
+                        self.save_enh_nodes.remove(i);
+                    }
+                    None => self.save_enh_nodes.push(id),
+                }
+            }
+        });
+    }
+
+    /// The trophy wall: one trophy per boss and biome; claimed trophies unlock small stat bonuses.
+    fn trophy_card(&mut self, ui: &mut Ui, sum: &save::Summary) {
+        let c = pal();
+        let gold = Color32::from_rgb(240, 190, 70);
+        settings_card(ui, t("🏆 Trophäenwand", "🏆 Trophy wall"), |ui| {
+            // Taken out while drawing (the pictures need `self`), put back at the end.
+            let Some(mut chosen_v) = self.save_troph.take() else {
+                ui.label(RichText::new(t("Noch keine Trophäenwand im Spielstand – besiege einmal einen Boss.", "No trophy wall in the save yet – beat a boss once.")).color(c.muted_fg));
+                return;
+            };
+            let chosen = &mut chosen_v;
+            let count = chosen.len();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(crate::tf!("{} von 40 Trophäen", "{} of 40 trophies", count)).size(15.0).family(semibold()).color(gold));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if outline_button(ui, t("Wie im Spielstand", "As in the save")).clicked() {
+                        *chosen = sum.trophies.clone().unwrap_or_default();
+                    }
+                    if outline_button(ui, t("Keine", "None")).clicked() {
+                        chosen.clear();
+                    }
+                    if outline_button(ui, t("Alle", "All")).clicked() {
+                        *chosen = all_trophies();
+                    }
+                });
+            });
+            ui.label(RichText::new(t("Klicke die Boss-Trophäen an, um sie zu beanspruchen. Je mehr Trophäen, desto mehr Boni unten.", "Click the boss trophies to claim them. The more trophies, the more bonuses below.")).small().color(c.muted_fg));
+            ui.add_space(8.0);
+            // Bonus track: 0 to 40 trophies with a mark at each bonus.
+            let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
+            let bar = egui::Rect::from_min_max(egui::pos2(track.left() + 10.0, track.top() + 8.0), egui::pos2(track.right() - 10.0, track.top() + 16.0));
+            let p = ui.painter();
+            p.rect_filled(bar, CornerRadius::same(4), c.muted);
+            p.rect_filled(egui::Rect::from_min_size(bar.min, vec2(bar.width() * (count as f32 / 40.0).min(1.0), bar.height())), CornerRadius::same(4), gold);
+            let mut tips = Vec::new();
+            for (need, de, en) in save::TROPHY_BONUSES {
+                let x = bar.left() + bar.width() * need as f32 / 40.0;
+                let got = count >= need;
+                let col = if got { Color32::from_rgb(70, 200, 120) } else { c.muted_fg };
+                p.circle(egui::pos2(x, bar.center().y), 6.0, if got { col } else { c.card }, Stroke::new(1.5f32, col));
+                p.text(egui::pos2(x, bar.bottom() + 6.0), egui::Align2::CENTER_TOP, need.to_string(), egui::FontId::new(10.0, semibold()), col);
+                p.text(egui::pos2(x, bar.bottom() + 20.0), egui::Align2::CENTER_TOP, if is_english() { en } else { de }, egui::FontId::proportional(9.0), col);
+                tips.push((egui::Rect::from_center_size(egui::pos2(x, bar.center().y + 16.0), vec2(30.0, 50.0)), need, if is_english() { en } else { de }, got));
+            }
+            for (r, need, name, got) in tips {
+                ui.interact(r, ui.id().with(("bonus", need)), Sense::hover()).on_hover_text(format!("{name}: {}", if got { t("freigeschaltet", "unlocked").to_string() } else { crate::tf!("ab {} Trophäen", "from {} trophies", need) }));
+            }
+            ui.add_space(8.0);
+            // One card per biome, like the game's wall: its picture, and the four bosses' trophies.
+            let biome_art: [(&str, &str); 10] = [
+                ("Icon_Biome_LushDownpoyr.png", "Dense_biozone_preview.png"),
+                ("Icon_Biome_RadioactiveZone.png", "Radioactive_exclusion_zone_preview.png"),
+                ("Icon_Biome_Sandblast.png", "Sandblasted_corridors_preview.png"),
+                ("Icon_Biome_Azura.png", "Azure_weald_preview.png"),
+                ("Icon_Biome_MagmaCave.png", "Magma_core_preview.png"),
+                ("Icon_Biome_FungusBog.png", "Fungus_bogs_preview.png"),
+                ("Icon_Biome_Salt.png", "Salt_pits_preview.png"),
+                ("Icon_Biome_IceCave.png", "Glacial_strata_preview.png"),
+                ("Icon_Biome_HollowBough.png", "Hollow_bough_preview.png"),
+                ("Icon_Biome_CrystalCave.png", "Crystalline_caverns_preview.png"),
+            ];
+            let boss_art = ["Icon_Boss_Gotoorak.png", "Icon_Boss_Bastion.png", "Icon_Boss_Rammer.png", "Icon_Boss_Bullethell.png"];
+            let cw = (ui.available_width() - 16.0) / 2.0;
+            let mut toggle = None;
+            grid(ui, save::BIOMES.len(), cw, 150.0, |ui, b| {
+                let r = ui.max_rect();
+                let p = ui.painter();
+                p.rect_filled(r, CornerRadius::same(12), c.bg);
+                if let Some(tex) = self.thumb(&nexus::file_url(biome_art[b].1)) {
+                    // Cover the card, cropping the picture's middle; darkened so the trophies stand out.
+                    let [tw, th] = tex.size();
+                    let (ar, ir) = (r.width() / r.height(), tw as f32 / th as f32);
+                    let uv = if ir > ar { let w = ar / ir; egui::Rect::from_min_max(egui::pos2(0.5 - w / 2.0, 0.0), egui::pos2(0.5 + w / 2.0, 1.0)) } else { let h = ir / ar; egui::Rect::from_min_max(egui::pos2(0.0, 0.5 - h / 2.0), egui::pos2(1.0, 0.5 + h / 2.0)) };
+                    egui::Image::new(egui::load::SizedTexture::from_handle(&tex)).uv(uv).tint(Color32::from_gray(95)).corner_radius(CornerRadius::same(12)).paint_at(ui, r);
+                }
+                let done = save::BOSSES.iter().all(|(id, _)| chosen.contains(&(b as i64, id.to_string())));
+                p.rect_stroke(r, CornerRadius::same(12), Stroke::new(if done { 2.0f32 } else { 1.0 }, if done { gold } else { c.border }), egui::StrokeKind::Inside);
+                if let Some(tex) = self.thumb(&nexus::file_url(biome_art[b].0)) {
+                    egui::Image::new(egui::load::SizedTexture::from_handle(&tex)).paint_at(ui, egui::Rect::from_min_size(r.min + vec2(12.0, 10.0), vec2(28.0, 28.0)));
+                }
+                p.text(r.min + vec2(48.0, 24.0), egui::Align2::LEFT_CENTER, save::BIOMES[b], egui::FontId::new(15.0, semibold()), Color32::WHITE);
+                if done {
+                    p.text(r.right_top() + vec2(-12.0, 24.0), egui::Align2::RIGHT_CENTER, t("✔ Komplett", "✔ Complete"), egui::FontId::new(11.0, semibold()), gold);
+                }
+                let slot = ((r.width() - 24.0 - 3.0 * 10.0) / 4.0).min(80.0);
+                for (k, (id, boss)) in save::BOSSES.iter().enumerate() {
+                    let s = egui::Rect::from_min_size(egui::pos2(r.left() + 12.0 + k as f32 * (slot + 10.0), r.bottom() - 12.0 - 84.0), vec2(slot, 84.0));
+                    let key = (b as i64, id.to_string());
+                    let on = chosen.contains(&key);
+                    let resp = ui.interact(s, ui.id().with(("trophy", b, k)), Sense::click());
+                    let hover = resp.hovered();
+                    p.rect(s, CornerRadius::same(10), if on { Color32::from_rgba_unmultiplied(60, 45, 10, 200) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 150) }, Stroke::new(if on || hover { 1.5f32 } else { 1.0 }, if on { gold } else if hover { c.fg } else { c.border }), egui::StrokeKind::Inside);
+                    if let Some(tex) = self.thumb(&nexus::file_url(boss_art[k])) {
+                        let [tw, th] = tex.size();
+                        let sc = (slot - 16.0).min(52.0) / tw.max(th) as f32;
+                        egui::Image::new(egui::load::SizedTexture::from_handle(&tex)).tint(if on { Color32::WHITE } else { Color32::from_gray(55) }).paint_at(ui, egui::Rect::from_center_size(s.center() - vec2(0.0, 10.0), vec2(tw as f32 * sc, th as f32 * sc)));
+                    }
+                    p.text(egui::pos2(s.center().x, s.bottom() - 8.0), egui::Align2::CENTER_BOTTOM, *boss, egui::FontId::proportional(10.0), if on { gold } else { c.muted_fg });
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{boss} – {}", save::BIOMES[b])).clicked() {
+                        toggle = Some(key);
+                    }
+                }
+            });
+            if let Some(key) = toggle {
+                match chosen.iter().position(|x| *x == key) {
+                    Some(i) => {
+                        chosen.remove(i);
+                    }
+                    None => chosen.push(key),
+                }
+            }
+            self.save_troph = Some(chosen_v);
+        });
+    }
+
+    /// The game's two cosmetic trees, redrawn: click any item to own it (no need to buy the way there).
+    fn cosmetics_card(&mut self, ui: &mut Ui, sum: &save::Summary) {
+        use cosmetics::Kind;
+        // Each node's picture, cut from in-game screenshots of the sheets (see target/sav/atlas.ps1).
+        let atlas = self.cos_tex[self.save_sheet]
+            .get_or_insert_with(|| {
+                let bytes: &[u8] = if self.save_sheet == 0 { include_bytes!("../assets/cosmetics1.png") } else { include_bytes!("../assets/cosmetics2.png") };
+                let img = image::load_from_memory(bytes).expect("cosmetics atlas").to_rgba8();
+                let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img);
+                ui.ctx().load_texture(format!("cosmetics{}", self.save_sheet), ci, egui::TextureOptions::LINEAR)
+            })
+            .clone();
+        settings_card(ui, t("Kosmetik einzeln freischalten", "Unlock single cosmetics"), |ui| {
+            let Some(chosen) = self.save_cos.as_mut() else {
+                ui.label(RichText::new(t("Noch keine Kosmetik-Daten im Spielstand – kaufe einmal etwas im Kosmetik-Menü des Spiels.", "No cosmetics data in the save yet – buy something in the game's cosmetics menu once.")).color(pal().muted_fg));
+                return;
+            };
+            ui.horizontal(|ui| {
+                for s in 0..2 {
+                    let label = crate::tf!("Baum {} ({}/{})", "Tree {} ({}/{})", s + 1, chosen[s].len(), save::SHEETS[s].1.len());
+                    if tab_button(ui, &label, self.save_sheet == s).clicked() {
+                        self.save_sheet = s;
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let s = self.save_sheet;
+                    if outline_button(ui, t("Wie im Spielstand", "As in the save")).clicked() {
+                        chosen[s] = sum.cosmetics.as_ref().map(|c| c[s].clone()).unwrap_or_default();
+                    }
+                    if outline_button(ui, t("Keine", "None")).clicked() {
+                        chosen[s].clear();
+                    }
+                    if outline_button(ui, t("Alle", "All")).clicked() {
+                        chosen[s] = save::sheet_ids(s);
+                    }
+                });
+            });
+            ui.label(RichText::new(t("Klicke Items an, um sie zu besitzen – ohne den Weg dorthin freizuschalten. Hell = ausgewählt, grüner Punkt = schon im Spielstand.", "Click items to own them – without unlocking the way there. Bright = chosen, green dot = already in the save.")).small().color(pal().muted_fg));
+            ui.add_space(6.0);
+            let sheet = save::SHEETS[self.save_sheet].1;
+            let had = sum.cosmetics.as_ref().map(|c| c[self.save_sheet].clone()).unwrap_or_default();
+            let chosen = &mut chosen[self.save_sheet];
+            let (x0, x1) = sheet.iter().fold((i32::MAX, i32::MIN), |(a, b), n| (a.min(n.1), b.max(n.1)));
+            let (y0, y1) = sheet.iter().fold((i32::MAX, i32::MIN), |(a, b), n| (a.min(n.2), b.max(n.2)));
+            let w = ui.available_width();
+            let scale = ((w - 60.0) / (x1 - x0) as f32).min(0.9);
+            let h = (y1 - y0) as f32 * scale + 60.0;
+            let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+            let left = rect.center().x - (x1 - x0) as f32 * scale / 2.0;
+            let pos = |n: &cosmetics::Node| egui::pos2(left + (n.1 - x0) as f32 * scale, rect.top() + 30.0 + (n.2 - y0) as f32 * scale);
+            let p = ui.painter_at(rect);
+            for n in sheet {
+                for l in n.3.iter().filter(|l| **l > n.0) {
+                    if let Some(m) = sheet.iter().find(|m| m.0 == *l) {
+                        p.line_segment([pos(n), pos(m)], Stroke::new(2.0f32, pal().border));
+                    }
+                }
+            }
+            let green = Color32::from_rgb(70, 190, 110);
+            for (j, n) in sheet.iter().enumerate() {
+                let c = pos(n);
+                // Items are boxes like in the game, merit nodes smaller.
+                let side = scale * if n.4 == Kind::Resource { 46.0 } else { 64.0 };
+                let r = egui::Rect::from_center_size(c, vec2(side, side));
+                let resp = ui.interact(r, ui.id().with(("cos", self.save_sheet, n.0)), Sense::click());
+                let on = chosen.contains(&n.0);
+                let uv = egui::Rect::from_min_size(egui::pos2((j % 10) as f32 / 10.0, (j / 10) as f32 / 9.0), vec2(0.1, 1.0 / 9.0));
+                p.rect_filled(r, CornerRadius::same(4), pal().bg);
+                p.image(atlas.id(), r, uv, if on { Color32::WHITE } else { Color32::from_gray(70) });
+                let stroke = if resp.hovered() { Stroke::new(2.0f32, pal().fg) } else if on { Stroke::new(2.0f32, pal().primary) } else { Stroke::new(1.0f32, pal().border) };
+                p.rect_stroke(r, CornerRadius::same(4), stroke, egui::StrokeKind::Outside);
+                if had.contains(&n.0) {
+                    p.circle(r.right_top(), 4.0, green, Stroke::new(1.0f32, pal().bg));
+                }
+                let kind = match n.4 {
+                    Kind::Vanity => t("Aussehen", "Vanity"),
+                    Kind::Pickaxe => t("Spitzhacke", "Pickaxe"),
+                    Kind::Pose => t("Siegerpose", "Victory pose"),
+                    Kind::Resource => t("Ressource", "Resource"),
+                };
+                let class = n.6.strip_suffix("ID").map(|c| format!(" · {c}")).unwrap_or_default();
+                let resp = resp.on_hover_text(format!("{}\n{kind}{class}", cosmetics::label(n.5)));
+                if resp.clicked() {
+                    match chosen.iter().position(|x| *x == n.0) {
+                        Some(i) => {
+                            chosen.remove(i);
+                        }
+                        None => chosen.push(n.0),
+                    }
+                }
+            }
         });
     }
 
@@ -2454,7 +3489,9 @@ impl eframe::App for App {
                 Page::Settings => self.page_settings(ui),
                 Page::Wiki => self.page_wiki(ui),
                 Page::SaveEditor => self.page_save(ui),
+                Page::Runs => self.page_runs(ui),
                 Page::WikiView => self.page_wiki_view(ui),
+                Page::WikiArticle => self.page_wiki_article(ui),
             }
         });
         self.place_webview(ctx, frame);
@@ -2484,7 +3521,8 @@ impl eframe::App for App {
             Mode::Screenshot => {
                 ctx.request_repaint();
                 // Take it after 120 frames, or later while a page is still loading its list (at most ~10 s).
-                let loading = (self.page == Page::Wiki && matches!(self.wiki_results, Some(None))) || self.thumbs.values().any(|t| matches!(t, Thumb::Loading));
+                let loading = (self.page == Page::Wiki && matches!(self.wiki_results, Some(None)))
+                    || (self.page == Page::WikiArticle && matches!(self.wiki_articles.get(&self.wiki_title), Some(None))) || self.thumbs.values().any(|t| matches!(t, Thumb::Loading));
                 let since = *self.shot_after.get_or_insert(ctx.input(|i| i.time));
                 if self.frame >= 120 && !self.shot_taken && (!loading || ctx.input(|i| i.time) - since > 10.0) {
                     self.shot_taken = true;

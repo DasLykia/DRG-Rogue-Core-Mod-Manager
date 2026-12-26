@@ -239,6 +239,11 @@ pub fn version_in_name(name: &str) -> Option<String> {
 }
 
 /// "v2.30" and "2.3.0" compare equal to "2.3".
+/// "v2.0" and "2.0.0" are the same version.
+pub fn same_version(a: &str, b: &str) -> bool {
+    norm_version(a) == norm_version(b)
+}
+
 fn norm_version(v: &str) -> String {
     let parts: Vec<String> = v.trim().trim_start_matches(['v', 'V']).split('.').map(|p| p.trim_start_matches('0').to_string()).collect();
     let mut parts: Vec<String> = parts.into_iter().map(|p| if p.is_empty() { "0".into() } else { p }).collect();
@@ -387,6 +392,8 @@ pub struct WikiIndex {
     pub other: Vec<String>,
     /// Picture address per page title, for weapons, equipment and enemies that have one.
     pub icons: std::collections::HashMap<String, String>,
+    /// Equipment by the wiki's own groups (Weapons, Support Tools, Grenades…).
+    pub gear: Vec<(String, Vec<String>)>,
 }
 
 /// Image file titles ("File:…") shown on a wiki page.
@@ -452,17 +459,513 @@ pub fn wiki_index() -> Result<WikiIndex, String> {
     }
     let (main, equip, creatures) = (wiki_links("Rogue_Core:Main")?, wiki_links("Rogue_Core:Equipment")?, wiki_links("Rogue_Core:Creatures")?);
     let mut idx = group_wiki(&all, &main, &equip, &creatures);
-    // Pictures are a nice-to-have: without them the page still works.
+    // Pictures and groups are a nice-to-have: without them the page still works.
+    let gear_art = wiki_gear_art().unwrap_or_default();
+    for (heading, pairs) in wiki_gear_sections().unwrap_or_default() {
+        let mut pages = Vec::new();
+        for (page, img) in pairs {
+            let page = page.strip_prefix(WIKI_NS).unwrap_or(&page).to_string();
+            if !idx.equipment.contains(&page) || idx.gear.iter().any(|(_, g)| g.contains(&page)) {
+                continue;
+            }
+            if let Some(f) = img.as_deref().map(|i| pick_gear_art(&page, i, &gear_art)) {
+                idx.icons.insert(page.clone(), file_url(&f));
+            }
+            pages.push(page);
+        }
+        if !pages.is_empty() {
+            idx.gear.push((heading, pages));
+        }
+    }
     let mut files: Vec<String> = [wiki_images("Rogue_Core:Equipment"), wiki_images("Rogue_Core:Creatures")].into_iter().flatten().flatten().filter(|f| f.ends_with(".png")).collect();
     // Big renders first, then the small "Icon … Simple" pictures as the fallback.
     files.sort_by_key(|f| f.starts_with("File:Icon ") && f.contains(" Simple"));
     for page in idx.equipment.iter().chain(&idx.creatures) {
+        if idx.icons.contains_key(page) {
+            continue;
+        }
         if let Some(f) = pick_icon(page, &files) {
-            let name = f.trim_start_matches("File:").replace(' ', "_");
-            idx.icons.insert(page.clone(), format!("https://deeprockgalactic.wiki.gg/wiki/Special:FilePath/{}", name.replace('"', "%22")));
+            idx.icons.insert(page.clone(), file_url(f));
         }
     }
     Ok(idx)
+}
+
+/// The game's own gear pictures on the wiki ("GearGraphic_…", one style for all).
+fn wiki_gear_art() -> Result<Vec<String>, String> {
+    let v = wiki_get(&[("action", "query"), ("list", "allimages"), ("aiprefix", "GearGraphic"), ("ailimit", "500")])?;
+    Ok(v["query"]["allimages"].as_array().into_iter().flatten().map(|i| s(&i["name"])).collect())
+}
+
+/// The equipment page's smallest sections (Weapons, Support Tools, Grenades…): each with its
+/// pages and, in the same order, the picture shown next to each.
+fn wiki_gear_sections() -> Result<Vec<(String, Vec<(String, Option<String>)>)>, String> {
+    let v = wiki_get(&[("action", "parse"), ("page", "Rogue_Core:Equipment"), ("prop", "sections")])?;
+    let secs = v["parse"]["sections"].as_array().cloned().unwrap_or_default();
+    let level = |i: usize| secs.get(i).and_then(|x| s(&x["level"]).parse::<u32>().ok()).unwrap_or(0);
+    let mut out = Vec::new();
+    for (i, sec) in secs.iter().enumerate() {
+        // Sections with subsections would repeat their children's pages.
+        if level(i + 1) > level(i) || s(&sec["line"]) == "Reclaimer Tech" {
+            continue;
+        }
+        let n = s(&sec["index"]);
+        let p = wiki_get(&[("action", "parse"), ("page", "Rogue_Core:Equipment"), ("section", &n), ("prop", "links|images")])?;
+        let links: Vec<String> = p["parse"]["links"].as_array().into_iter().flatten().filter(|l| l["ns"] == 6000 && l.get("exists").is_some()).map(|l| s(&l["*"])).collect();
+        let images: Vec<String> = p["parse"]["images"].as_array().into_iter().flatten().map(s).collect();
+        let pairs = links.into_iter().enumerate().map(|(k, l)| (l, images.get(k).cloned())).collect();
+        out.push((s(&sec["line"]), pairs));
+    }
+    Ok(out)
+}
+
+/// The picture shown for a page, swapped for the matching GearGraphic one when it's another style.
+fn pick_gear_art(page: &str, img: &str, art: &[String]) -> String {
+    if img.starts_with("GearGraphic") {
+        return img.to_string();
+    }
+    let key = |n: &str| icon_key(&n.replace("GearGraphic_", "").replace('_', " "));
+    let (ik, pk) = (key(img), key(page));
+    art.iter().find(|a| {
+        let ak = key(a);
+        ak.len() >= 4 && ((ak.starts_with(&ik) && ik.len() >= 4) || pk.starts_with(&ak))
+    })
+    .cloned()
+    .unwrap_or_else(|| img.to_string())
+}
+
+/// A wiki page in short: picture, key facts (infobox and stats), quote and text.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WikiArticle {
+    pub image: Option<String>,
+    pub facts: Vec<(String, String)>,
+    pub quote: Option<String>,
+    pub blocks: Vec<WikiBlock>,
+    /// Picture address per `⟦icon⟧` name used in the text.
+    pub icons: std::collections::HashMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WikiBlock {
+    Heading(String),
+    Text(String),
+    Bullet(String),
+    /// Rows of cells (the first row is usually the header).
+    Table(Vec<Vec<String>>),
+    /// Pictures with their captions.
+    Images(Vec<(String, String)>),
+}
+
+pub fn wiki_article(title: &str) -> Result<WikiArticle, String> {
+    let page = format!("{WIKI_NS}{title}");
+    let v = wiki_get(&[("action", "parse"), ("page", &page), ("prop", "wikitext"), ("redirects", "1")])?;
+    let text = v["parse"]["wikitext"]["*"].as_str().ok_or_else(|| s(&v["error"]["info"]))?;
+    let mut a = parse_wikitext(title, text);
+    let mut names: Vec<String> = Vec::new();
+    for b in &a.blocks {
+        let texts: Vec<&String> = match b {
+            WikiBlock::Heading(t) | WikiBlock::Text(t) | WikiBlock::Bullet(t) => vec![t],
+            WikiBlock::Table(rows) => rows.iter().flatten().collect(),
+            WikiBlock::Images(_) => vec![],
+        };
+        for n in texts.into_iter().flat_map(|t| icon_names(t)) {
+            if !names.iter().any(|x| x == n) {
+                names.push(n.to_string());
+            }
+        }
+    }
+    // Icons are a nice-to-have: the page still shows without them.
+    if !names.is_empty() {
+        a.icons = wiki_icons(&names).unwrap_or_default();
+    }
+    Ok(a)
+}
+
+pub fn file_url(file: &str) -> String {
+    let name = file.trim().trim_start_matches("File:").trim_start_matches("file:").replace(' ', "_");
+    format!("https://deeprockgalactic.wiki.gg/wiki/Special:FilePath/{}", name.replace('"', "%22"))
+}
+
+/// Splits `s` at `sep` where it isn't inside [[ ]] or {{ }}.
+fn split_top(s: &str, sep: char) -> Vec<String> {
+    let (mut out, mut cur, mut depth) = (Vec::new(), String::new(), 0i32);
+    let b: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < b.len() {
+        let two: String = b[i..(i + 2).min(b.len())].iter().collect();
+        if two == "[[" || two == "{{" {
+            depth += 1;
+            cur.push_str(&two);
+            i += 2;
+            continue;
+        }
+        if (two == "]]" || two == "}}") && depth > 0 {
+            depth -= 1;
+            cur.push_str(&two);
+            i += 2;
+            continue;
+        }
+        if b[i] == sep && depth == 0 {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(b[i]);
+        }
+        i += 1;
+    }
+    out.push(cur);
+    out
+}
+
+/// Wiki markup to plain text: links to their text, bold/italic marks, tags and templates removed.
+fn plain(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("{{") {
+            // Inline templates (icons, notes) carry no text worth showing.
+            let mut depth = 1;
+            let mut end = r.len();
+            let mut it = r.char_indices().peekable();
+            while let Some((i, c)) = it.next() {
+                let next = it.peek().map(|x| x.1);
+                if c == '{' && next == Some('{') {
+                    depth += 1;
+                    it.next();
+                } else if c == '}' && next == Some('}') {
+                    depth -= 1;
+                    it.next();
+                    if depth == 0 {
+                        end = i + 2;
+                        break;
+                    }
+                }
+            }
+            rest = &r[end.min(r.len())..];
+        } else if let Some(r) = rest.strip_prefix("[[") {
+            let end = r.find("]]").unwrap_or(r.len());
+            let inner = &r[..end];
+            if !inner.to_lowercase().starts_with("file:") && !inner.to_lowercase().starts_with("category:") {
+                let text = inner.rsplit('|').next().unwrap_or(inner);
+                out.push_str(text.trim_start_matches("Rogue Core:").trim_start_matches("Rogue_Core:").split('#').next().unwrap_or(text));
+            }
+            rest = &r[(end + 2).min(r.len())..];
+        } else if let Some(r) = rest.strip_prefix('<') {
+            let end = r.find('>').map_or(r.len(), |e| e + 1);
+            let tag = r[..end].to_lowercase();
+            if tag.starts_with("br") {
+                out.push(' ');
+            } else if tag.starts_with("ref") && !tag.ends_with("/>") {
+                // Footnotes: skip to their end.
+                let close = r.find("</ref>").map_or(r.len(), |e| e + 6);
+                rest = &r[close..];
+                continue;
+            }
+            rest = &r[end..];
+        } else {
+            let c = rest.chars().next().unwrap();
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    let out = out.replace("'''", "").replace("''", "");
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Reads the page's templates (infobox, stats, quote, upgrade table) and its text sections.
+pub fn parse_wikitext(title: &str, text: &str) -> WikiArticle {
+    let text = text.replace("{{PAGENAME}}", title);
+    // Gallery lines ("File:x.png|caption") become ordinary picture links.
+    let text = match (text.find("<gallery"), text.find("</gallery>")) {
+        (Some(a), Some(b)) if b > a => {
+            let inner = &text[a..b];
+            let pics: String = inner[inner.find('>').map_or(0, |x| x + 1)..].lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| format!("[[{l}]] ")).collect();
+            format!("{}\n{pics}\n{}", &text[..a], &text[b + 10..])
+        }
+        _ => text,
+    };
+    let mut a = WikiArticle::default();
+    let mut body = String::new();
+    let mut rest = text.as_str();
+    // Top-level templates are taken out of the text and read for their values.
+    while let Some(i) = rest.find("{{") {
+        body.push_str(&rest[..i]);
+        let mut depth = 0;
+        let (mut end, mut inner_end) = (rest.len(), rest.len());
+        let bytes = rest.as_bytes();
+        let mut j = i;
+        while j + 1 < bytes.len() {
+            if &bytes[j..j + 2] == b"{{" {
+                depth += 1;
+                j += 2;
+            } else if &bytes[j..j + 2] == b"}}" {
+                depth -= 1;
+                j += 2;
+                if depth == 0 {
+                    (end, inner_end) = (j, j - 2);
+                    break;
+                }
+            } else {
+                j += 1;
+            }
+        }
+        let inner = &rest[i + 2..inner_end.max(i + 2)];
+        rest = &rest[end..];
+        let parts = split_top(inner, '|');
+        let name = parts[0].trim().to_lowercase();
+        let mut named = Vec::new();
+        let mut positional = Vec::new();
+        for p in &parts[1..] {
+            match p.split_once('=') {
+                Some((k, v)) if !k.contains("[[") && !k.contains("{{") => named.push((k.trim().to_string(), v.trim().to_string())),
+                _ => positional.push(p.trim().to_string()),
+            }
+        }
+        let get = |k: &str| named.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone());
+        // Only the first infobox: later ones describe related things (a spawner, a variant).
+        if name.contains("infobox") && a.image.is_none() && a.facts.is_empty() {
+            if let Some(img) = get("image").filter(|v| !v.is_empty()) {
+                let file = img.trim_start_matches("[[").trim_end_matches("]]").split('|').next().unwrap_or("").to_string();
+                a.image.get_or_insert(file_url(&file));
+            }
+            for (k, v) in &named {
+                let (kl, v) = (k.to_lowercase(), plain(v));
+                if !["name", "image", "icon", "pitch", "caption"].contains(&kl.as_str()) && !v.is_empty() {
+                    a.facts.push((k.clone(), v));
+                }
+            }
+        } else if name == "equipment stats" {
+            for (k, v) in &named {
+                let kl = k.to_lowercase();
+                if kl.ends_with(" name") || kl == "bonus type" || v.is_empty() {
+                    continue;
+                }
+                let label = get(&format!("{k} name")).or_else(|| (kl == "bonus").then(|| get("bonus type")).flatten()).unwrap_or_else(|| {
+                    let mut c = k.chars();
+                    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+                });
+                a.facts.push((plain(&label), plain(v)));
+            }
+        } else if name == "quote" {
+            let q = plain(positional.first().map_or("", |s| s.as_str())).trim_matches(['"', '“', '”']).to_string();
+            if !q.is_empty() {
+                if a.quote.is_none() {
+                    a.quote = Some(q);
+                } else {
+                    body.push_str(&format!("\n\n{q}\n\n"));
+                }
+            }
+        } else if name == "roguecore icon" {
+            // Kept as a marker; wiki_article looks up its picture.
+            if let Some(n) = positional.first().filter(|n| !n.is_empty()) {
+                body.push_str(&format!("⟦{n}⟧"));
+            }
+        } else if name.contains("upgrade table") {
+            for p in positional.iter().map(|p| plain(p)).filter(|p| !p.is_empty()) {
+                body.push_str(&format!("\n* {p}"));
+            }
+            body.push('\n');
+        }
+    }
+    body.push_str(rest);
+    let mut para = String::new();
+    let flush = |para: &mut String, blocks: &mut Vec<WikiBlock>| {
+        let p = plain(para);
+        if !p.is_empty() {
+            blocks.push(WikiBlock::Text(p));
+        }
+        para.clear();
+    };
+    let attr = |s: &str| s.contains('=') && ["style", "width", "colspan", "rowspan", "class", "align"].iter().any(|w| s.contains(w));
+    let mut table: Option<Vec<Vec<String>>> = None;
+    for line in body.lines() {
+        let l = line.trim();
+        if l.starts_with("{|") {
+            flush(&mut para, &mut a.blocks);
+            table = Some(Vec::new());
+            continue;
+        }
+        if let Some(rows) = table.as_mut() {
+            let end = l.ends_with("|}");
+            let l = l.trim_end_matches("|}").trim();
+            if l.starts_with("|-") || rows.is_empty() {
+                rows.push(Vec::new());
+            }
+            if (l.starts_with('|') || l.starts_with('!')) && !l.starts_with("|-") && !l.starts_with("|+") {
+                let sep = if l.starts_with('!') { "!!" } else { "||" };
+                for cell in l[1..].split(sep) {
+                    let parts = split_top(cell, '|');
+                    let content = if parts.len() > 1 && attr(&parts[0]) { parts[1..].join("|") } else { cell.to_string() };
+                    rows.last_mut().unwrap().push(content);
+                }
+            } else if !l.starts_with("|-") && !l.starts_with("|+") {
+                // A cell going on over several lines.
+                if let Some(c) = rows.last_mut().and_then(|r| r.last_mut()) {
+                    c.push(' ');
+                    c.push_str(l);
+                }
+            }
+            if end {
+                let mut rows: Vec<Vec<String>> = table.take().unwrap().iter().map(|r| r.iter().map(|c| plain(c).replace("==", "").trim_matches(['=', ' ']).to_string()).collect::<Vec<_>>()).filter(|r: &Vec<String>| r.iter().any(|c| !c.is_empty())).collect();
+                // Columns that are empty everywhere (sound files, unused notes) are left out.
+                let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+                for k in (0..cols).rev() {
+                    if rows.iter().all(|r| r.get(k).is_none_or(|c| c.is_empty())) {
+                        rows.iter_mut().for_each(|r| if k < r.len() { r.remove(k); });
+                    }
+                }
+                if !rows.is_empty() {
+                    a.blocks.push(WikiBlock::Table(rows));
+                }
+            }
+            continue;
+        }
+        let (l, pics) = take_images(l);
+        if !pics.is_empty() {
+            flush(&mut para, &mut a.blocks);
+            match a.blocks.last_mut() {
+                Some(WikiBlock::Images(v)) => v.extend(pics),
+                _ => a.blocks.push(WikiBlock::Images(pics)),
+            }
+        }
+        let l = l.trim();
+        if l.starts_with('=') && l.ends_with('=') && l.len() > 2 {
+            flush(&mut para, &mut a.blocks);
+            let h = plain(l.trim_matches('='));
+            if !h.is_empty() {
+                a.blocks.push(WikiBlock::Heading(h));
+            }
+        } else if let Some(b) = l.strip_prefix('*') {
+            flush(&mut para, &mut a.blocks);
+            let b = plain(b.trim_start_matches('*'));
+            if !b.is_empty() {
+                a.blocks.push(WikiBlock::Bullet(b));
+            }
+        } else if l.is_empty() {
+            flush(&mut para, &mut a.blocks);
+        } else {
+            para.push(' ');
+            para.push_str(l);
+        }
+    }
+    flush(&mut para, &mut a.blocks);
+    // Headings with nothing under them (an empty gallery, a stub section) are dropped.
+    let blocks = std::mem::take(&mut a.blocks);
+    for (i, b) in blocks.iter().enumerate() {
+        if matches!(b, WikiBlock::Heading(_)) && matches!(blocks.get(i + 1), Some(WikiBlock::Heading(_)) | None) {
+            continue;
+        }
+        a.blocks.push(b.clone());
+    }
+    a
+}
+
+/// Takes the pictures out of a line of wiki text: (the rest, [(picture address, caption)]).
+/// Other files (sounds) are dropped.
+fn take_images(line: &str) -> (String, Vec<(String, String)>) {
+    let (mut rest, mut pics) = (String::new(), Vec::new());
+    let mut s = line;
+    while let Some(i) = s.find("[[File:").or_else(|| s.find("[[file:")) {
+        rest.push_str(&s[..i]);
+        let mut depth = 0;
+        let mut end = s.len();
+        let b = s.as_bytes();
+        let mut j = i;
+        while j + 1 < b.len() {
+            match &b[j..j + 2] {
+                b"[[" => (depth += 1, j += 2).1,
+                b"]]" => {
+                    depth -= 1;
+                    j += 2;
+                    if depth == 0 {
+                        end = j;
+                        break;
+                    }
+                }
+                _ => j += 1,
+            }
+        }
+        let inner = s[i + 2..end.saturating_sub(2).max(i + 2)].to_string();
+        s = &s[end..];
+        let parts = split_top(&inner, '|');
+        let file = parts[0][5..].trim().to_string();
+        let lower = file.to_lowercase();
+        if [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| lower.ends_with(e)) {
+            let skip = |p: &str| {
+                let p = p.trim().to_lowercase();
+                ["thumb", "thumbnail", "left", "right", "center", "none", "frameless", "frame", "border"].contains(&p.as_str()) || p.ends_with("px") || p.starts_with("link=") || p.starts_with("alt=") || p.starts_with("upright")
+            };
+            let caption = parts[1..].iter().rev().find(|p| !skip(p)).map(|p| plain(p)).unwrap_or_default();
+            pics.push((file_url(&file), caption));
+        }
+    }
+    rest.push_str(s);
+    (rest, pics)
+}
+
+/// The picture behind each `⟦icon⟧` marker, by asking the wiki to draw them all in one go.
+fn wiki_icons(names: &[String]) -> Result<std::collections::HashMap<String, String>, String> {
+    let text: String = names.iter().enumerate().map(|(i, n)| format!("ICON{i}: {{{{RogueCore Icon|{n}}}}}\n\n")).collect();
+    let v: Value = agent()
+        .post(WIKI_API)
+        .send_form(&[("action", "parse"), ("format", "json"), ("contentmodel", "wikitext"), ("prop", "text"), ("disablelimitreport", "1"), ("text", &text)])
+        .map_err(|e| e.to_string())?
+        .into_json()
+        .map_err(|e| e.to_string())?;
+    let html = s(&v["parse"]["text"]["*"]);
+    let mut out = std::collections::HashMap::new();
+    for (i, n) in names.iter().enumerate() {
+        let Some(start) = html.find(&format!("ICON{i}:")) else { continue };
+        let part = &html[start..];
+        let part = &part[..part[5..].find("ICON").map_or(part.len(), |e| e + 5)];
+        if let Some(src) = part.split("src=\"").nth(1).and_then(|x| x.split('"').next()) {
+            let src = src.replace("&amp;", "&");
+            out.insert(n.clone(), if src.starts_with('/') { format!("https://deeprockgalactic.wiki.gg{src}") } else { src });
+        }
+    }
+    Ok(out)
+}
+
+/// Colour (RGB) and wiki icon of an element or effect word ("fire", "Electric", "stunned"…).
+pub fn element(word: &str) -> Option<([u8; 3], &'static str)> {
+    let w = word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let is = |l: &[&str]| l.contains(&w.as_str());
+    Some(if is(&["fire", "burn", "burning", "burns", "flame", "flames", "incendiary", "heat"]) {
+        ([255, 120, 50], "Icon Element Fire Colored.png")
+    } else if is(&["electric", "electricity", "electrical", "electrocute", "electrocuted", "electrocution", "shock", "voltaic"]) {
+        ([90, 170, 255], "Icon Element Electricity Colored.png")
+    } else if is(&["ice", "cold", "freeze", "frozen", "freezing", "cryo", "frost"]) {
+        ([140, 210, 255], "Icon Element Ice Colored.png")
+    } else if is(&["poison", "poisoned", "toxic", "neurotoxin"]) {
+        ([180, 120, 240], "Icon Element Poison Colored.png")
+    } else if is(&["radiation", "radioactive", "irradiated"]) {
+        ([200, 230, 60], "Icon Element Radiation Colored.png")
+    } else if is(&["acid", "corrosive", "corrosion"]) {
+        ([120, 220, 80], "Icon Element Acid Colored.png")
+    } else if is(&["stun", "stuns", "stunned", "stunning"]) {
+        ([240, 200, 60], "Icon Upgrade Stun Colored.png")
+    } else if is(&["slow", "slowdown", "slowed", "slows"]) {
+        ([120, 200, 220], "Icon Upgrade Slowdown Colored.png")
+    } else if is(&["explosive", "explosion", "explosions", "explode", "explodes"]) {
+        ([255, 150, 60], "Icon Damage Type Explosion RC.png")
+    } else if is(&["kinetic"]) {
+        ([200, 200, 210], "")
+    } else {
+        return None;
+    })
+}
+
+/// Every `⟦icon⟧` name in a text.
+pub fn icon_names(s: &str) -> impl Iterator<Item = &str> {
+    s.split('⟦').skip(1).filter_map(|p| p.split_once('⟧').map(|x| x.0))
+}
+
+/// A text without its `⟦icon⟧` markers.
+pub fn without_icons(s: &str) -> String {
+    let mut out = String::new();
+    for (i, p) in s.split('⟦').enumerate() {
+        out.push_str(if i == 0 { p } else { p.split_once('⟧').map_or(p, |x| x.1) });
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Sorts page titles into sections; drafts, sandboxes and old alpha notes are left out.
@@ -639,6 +1142,23 @@ mod tests {
         assert_eq!(pick_icon("Core Spawn Bruiser", &files).map(String::as_str), Some("File:Corespawn Bruiser.png"));
         assert_eq!(pick_icon("LOK-1 Smart Rifle", &files).map(String::as_str), Some("File:Icon LOK-1 Simple.png"));
         assert_eq!(pick_icon("Combat Pickaxe", &files), None);
+        let art: Vec<String> = ["GearGraphic_DuelMachinePistols_DMP_MK_II.png", "GearGraphic_LOK-1.png", "GearGraphic_MachinePistol_BXE_C.png"].map(String::from).to_vec();
+        assert_eq!(pick_gear_art("Beltstrom CMP-60", "Machine_Pistol_Render_(Transparent).png", &art), "GearGraphic_MachinePistol_BXE_C.png");
+        assert_eq!(pick_gear_art("LOK-1 Smart Rifle", "RC_LOK-1_Smart_Rifle.png", &art), "GearGraphic_LOK-1.png");
+        assert_eq!(pick_gear_art("Trident D.E.S", "RC_Trident_C.png", &art), "RC_Trident_C.png");
+        let a = parse_wikitext("Boom", "{{Stub}}\n{{equipment infobox\n| name = X\n| image = [[File:A b.png]]\n| type = Grenade\n}}\n{{Equipment stats\n| custom1 name = Bomblets\n| custom1 = 9\n| bonus = 25%\n| bonus type = Weakpoint Damage\n}}\n{{Quote|Hi [[Rogue Core:Foo|there]].|Desc}}\nThe '''{{PAGENAME}}''' is <br>big.\n\n== Combat ==\n* one {{RogueCore Icon|x}}\n== Upgrades ==\n{|{| class=\"w\"\n! U\n|-\n| style=\"x\" | <span style=\"color:#2ae686>+30%</span>{{I|a|b}} Rate of Fire\n| note\n|}\n== Gallery ==\n<gallery>\nFile:z.png|z\n</gallery>\n");
+        assert_eq!(a.image.as_deref(), Some("https://deeprockgalactic.wiki.gg/wiki/Special:FilePath/A_b.png"));
+        assert_eq!(a.facts, vec![("type".into(), "Grenade".into()), ("Bomblets".into(), "9".into()), ("Weakpoint Damage".into(), "25%".into())]);
+        assert_eq!(a.quote.as_deref(), Some("Hi there."));
+        assert_eq!(a.blocks, vec![WikiBlock::Text("The Boom is big.".into()), WikiBlock::Heading("Combat".into()), WikiBlock::Bullet("one ⟦x⟧".into()),
+                WikiBlock::Heading("Upgrades".into()),
+                WikiBlock::Table(vec![vec!["U".into()], vec!["+30% Rate of Fire".into(), "note".into()]]),
+                WikiBlock::Heading("Gallery".into()),
+                WikiBlock::Images(vec![("https://deeprockgalactic.wiki.gg/wiki/Special:FilePath/z.png".into(), "z".into())]),
+            ]
+        );
+        assert_eq!(without_icons("a ⟦x⟧ b"), "a b");
+        assert_eq!(icon_names("⟦x⟧ b ⟦y z⟧").collect::<Vec<_>>(), ["x", "y z"]);
         // With CMM_LIVE=1 this also checks the live wiki.
         if std::env::var("CMM_LIVE").is_ok() {
             let live = wiki_index().unwrap();
