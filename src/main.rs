@@ -1008,13 +1008,13 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if primary_button(ui, t("Exportieren…", "Export…")).clicked() {
-                        let only = match self.export_choice {
-                            0 => None,
-                            1 => Some(self.lib.enabled_keys()),
-                            i => self.lib.settings.profiles.get(i - 2).map(|p| p.mods.clone()),
+                        let (only, profile) = match self.export_choice {
+                            0 => (None, None),
+                            1 => (Some(self.lib.enabled_keys()), None),
+                            i => self.lib.settings.profiles.get(i - 2).map_or((None, None), |p| (Some(p.mods.clone()), Some(p.name.clone()))),
                         };
                         close = true;
-                        self.export_mods(only);
+                        self.export_mods(only, profile);
                     }
                     if outline_button(ui, t("Abbrechen", "Cancel")).clicked() {
                         close = true;
@@ -1027,9 +1027,10 @@ impl App {
         }
     }
 
-    fn export_mods(&mut self, only: Option<Vec<String>>) {
-        let Some(dest) = rfd::FileDialog::new().add_filter("Mod-Paket", &["zip"]).set_file_name("rogue-core-mods.zip").save_file() else { return };
-        match self.lib.export(&dest, only.as_deref()) {
+    fn export_mods(&mut self, only: Option<Vec<String>>, profile: Option<String>) {
+        let file = profile.as_ref().map_or("rogue-core-mods.zip".to_string(), |p| format!("rogue-core-profil-{}.zip", p.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")));
+        let Some(dest) = rfd::FileDialog::new().add_filter("Mod-Paket", &["zip"]).set_file_name(file).save_file() else { return };
+        match self.lib.export(&dest, only.as_deref(), profile.as_deref()) {
             Ok(n) => self.toast(crate::tf!("{} Mods exportiert nach {}", "Exported {} mods to {}", n, dest.display()), false),
             Err(e) => self.toast(crate::tf!("Export fehlgeschlagen: {}", "Export failed: {}", e), true),
         }

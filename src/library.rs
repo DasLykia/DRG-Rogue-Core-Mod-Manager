@@ -651,7 +651,7 @@ impl Library {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let stamp = now();
         let path = (0..).map(|i| dir.join(format!("backup-{stamp}-{reason}-{i}.zip"))).find(|p| !p.exists()).unwrap();
-        self.export(&path, None)?;
+        self.export(&path, None, None)?;
         for old in self.backups().into_iter().skip(self.max_backups()) {
             let _ = fs::remove_file(old.path);
         }
@@ -711,6 +711,9 @@ impl Library {
 struct ModPack {
     version: u32,
     mods: Vec<InstalledMod>,
+    /// Set when a profile was exported: importing makes it a profile again and switches to it.
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 /// A plain file or folder name: no path separators, not "." or "..".
@@ -736,8 +739,9 @@ impl Library {
     }
 
     /// Writes mods (their list entries and files) into one .zip that `import` reads back: all of
-    /// them, or only those in `only` (which then come back switched on).
-    pub fn export(&self, dest: &Path, only: Option<&[String]>) -> Result<usize, String> {
+    /// them, or only those in `only` (which then come back switched on); `profile` names the
+    /// profile they are, so the import becomes that profile.
+    pub fn export(&self, dest: &Path, only: Option<&[String]>, profile: Option<&str>) -> Result<usize, String> {
         let paks = self.paks_dir();
         let mut z = zip::ZipWriter::new(fs::File::create(dest).map_err(|e| e.to_string())?);
         let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -745,7 +749,7 @@ impl Library {
             Some(keys) => self.mods.iter().filter(|m| keys.contains(&m.key)).map(|m| InstalledMod { enabled: true, ..m.clone() }).collect(),
             None => self.mods.clone(),
         };
-        let pack = ModPack { version: 1, mods: mods.clone() };
+        let pack = ModPack { version: 1, mods: mods.clone(), profile: profile.map(String::from) };
         z.start_file("modpack.json", opt).map_err(|e| e.to_string())?;
         std::io::Write::write_all(&mut z, serde_json::to_string_pretty(&pack).map_err(|e| e.to_string())?.as_bytes()).map_err(|e| e.to_string())?;
         for m in &mods {
@@ -788,7 +792,9 @@ impl Library {
         let tmp = self.data_dir.join("import");
         let _ = fs::remove_dir_all(&tmp);
         let mut n = 0;
+        let mut keys = Vec::new();
         for m in pack.mods {
+            keys.push(m.key.clone());
             if !m.ue4ss.is_empty() {
                 let Some(base) = self.ue4ss_mods_dir() else { continue };
                 if !plain_name(&m.key) || !plain_name(&m.ue4ss) || extract_tree(&mut z, Path::new(&format!("files/{}/ue4ss", m.key)), &base.join(&m.ue4ss))? == 0 {
@@ -823,6 +829,15 @@ impl Library {
             n += 1;
         }
         let _ = fs::remove_dir_all(&tmp);
+        if let Some(name) = pack.profile.filter(|n| !n.trim().is_empty()) {
+            // A name that's taken gets a number: "Multiplayer (2)".
+            let taken = |n: &str| self.settings.profiles.iter().any(|p| p.name.eq_ignore_ascii_case(n));
+            let name = (1..).map(|i| if i == 1 { name.clone() } else { format!("{name} ({i})") }).find(|n| !taken(n)).unwrap();
+            keys.retain(|k| self.mods.iter().any(|m| &m.key == k));
+            self.settings.profiles.push(Profile { name: name.clone(), mods: keys.clone() });
+            self.apply_profile(&keys)?;
+            self.settings.active_profile = name;
+        }
         self.save();
         Ok(n)
     }
@@ -1025,10 +1040,16 @@ mod tests {
         lib.apply_profile(std::slice::from_ref(&k)).unwrap();
         assert_eq!(lib.enabled_keys(), vec![k.clone()]);
         let only = root.join("only.zip");
-        assert_eq!(lib.export(&only, Some(std::slice::from_ref(&k))).unwrap(), 1);
+        assert_eq!(lib.export(&only, Some(std::slice::from_ref(&k)), Some("Solo")).unwrap(), 1);
         let others: Vec<String> = lib.mods.iter().map(|m| m.key.clone()).filter(|x| *x != k).collect();
         lib.apply_profile(&others).unwrap();
-        lib.export(&pack, None).unwrap();
+        // Importing an exported profile makes it a profile again and switches to it.
+        lib.import(&only).unwrap();
+        assert_eq!(lib.settings.profiles, vec![Profile { name: "Solo".into(), mods: vec![k.clone()] }]);
+        assert_eq!((lib.settings.active_profile.as_str(), lib.enabled_keys()), ("Solo", vec![k.clone()]));
+        lib.settings.profiles.clear();
+        lib.apply_profile(&others).unwrap();
+        lib.export(&pack, None, None).unwrap();
         lib.remove(&k).unwrap();
         assert_eq!(lib.import(&pack).unwrap(), 2);
         let m = lib.mods.iter().find(|m| m.key == k).unwrap();
@@ -1082,7 +1103,7 @@ mod tests {
         assert!(umods.join("JoinableMod").join("Scripts").join("main.lua").exists());
         // Export / import keeps the UE4SS mod.
         let pack2 = root.join("pack2.zip");
-        lib.export(&pack2, None).unwrap();
+        lib.export(&pack2, None, None).unwrap();
         lib.remove(&k).unwrap();
         assert!(!dir.exists());
         lib.import(&pack2).unwrap();
