@@ -58,6 +58,18 @@ pub struct Settings {
     pub minimize_on_launch: bool,
     /// Library sort at start: 0 install order, 1 name, 2 recently added.
     pub default_sort: u8,
+    /// Mod profiles the person made (e.g. multiplayer / singleplayer).
+    pub profiles: Vec<Profile>,
+    /// Name of the profile last switched to ("" for none).
+    pub active_profile: String,
+}
+
+/// A named set of mods that are on together; every other mod is off.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    /// Keys of the mods that are on in this profile.
+    pub mods: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -379,6 +391,13 @@ impl Library {
             }
         }
         let ext = source.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if ext == "7z" || ext == "rar" {
+            // Nexus mods (often UE4SS ones) also come as .7z/.rar: unpack, repack as .zip, install that.
+            let zip = repack_as_zip(source)?;
+            let r = self.install(&zip, meta);
+            let _ = fs::remove_file(&zip);
+            return r;
+        }
         if ext == "zip" {
             if let Some(root) = ue4ss_root(source)? {
                 return self.install_ue4ss(source, &root, meta);
@@ -521,6 +540,42 @@ fn ue4ss_root(zip_path: &Path) -> Result<Option<PathBuf>, String> {
     }))
 }
 
+/// Unpacks a .7z/.rar with Windows' own `tar` (libarchive) and packs the files into a .zip in the
+/// temp folder, keeping the folder layout.
+fn repack_as_zip(source: &Path) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!("cmm-unpack-{}-{}", now(), std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let ok = quiet("tar").arg("-xf").arg(source).arg("-C").arg(&dir).status().map(|s| s.success()).unwrap_or(false);
+    let result = (|| {
+        let mut files = Vec::new();
+        let mut stack = vec![dir.clone()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).map_err(|e| e.to_string())?.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    files.push(p);
+                }
+            }
+        }
+        if !ok || files.is_empty() {
+            return Err(t("Dieses Archiv (.7z/.rar) lässt sich hier nicht entpacken – bitte selbst entpacken und die Dateien hinzufügen.", "This archive (.7z/.rar) can't be unpacked here – please unpack it yourself and add the files.").to_string());
+        }
+        let zip_path = dir.with_extension("zip");
+        let mut w = zip::ZipWriter::new(fs::File::create(&zip_path).map_err(|e| e.to_string())?);
+        for f in files {
+            let rel = f.strip_prefix(&dir).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+            w.start_file(rel, zip::write::SimpleFileOptions::default()).map_err(|e| e.to_string())?;
+            std::io::copy(&mut fs::File::open(&f).map_err(|e| e.to_string())?, &mut w).map_err(|e| e.to_string())?;
+        }
+        w.finish().map_err(|e| e.to_string())?;
+        Ok(zip_path)
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
 /// Writes every zip entry under `prefix` into `dest`, keeping the folder layout below it.
 fn extract_tree(z: &mut zip::ZipArchive<fs::File>, prefix: &Path, dest: &Path) -> Result<usize, String> {
     let mut n = 0;
@@ -596,7 +651,7 @@ impl Library {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let stamp = now();
         let path = (0..).map(|i| dir.join(format!("backup-{stamp}-{reason}-{i}.zip"))).find(|p| !p.exists()).unwrap();
-        self.export(&path)?;
+        self.export(&path, None)?;
         for old in self.backups().into_iter().skip(self.max_backups()) {
             let _ = fs::remove_file(old.path);
         }
@@ -664,15 +719,36 @@ fn plain_name(s: &str) -> bool {
 }
 
 impl Library {
-    /// Writes every mod (its list entry and its files) into one .zip that `import` reads back.
-    pub fn export(&self, dest: &Path) -> Result<usize, String> {
+    /// The keys of the mods that are on right now.
+    pub fn enabled_keys(&self) -> Vec<String> {
+        self.mods.iter().filter(|m| m.enabled).map(|m| m.key.clone()).collect()
+    }
+
+    /// Switches exactly the mods in `keys` on and every other one off.
+    pub fn apply_profile(&mut self, keys: &[String]) -> Result<(), String> {
+        let all: Vec<(String, bool)> = self.mods.iter().map(|m| (m.key.clone(), keys.contains(&m.key))).collect();
+        for (k, on) in all {
+            if self.mods.iter().any(|m| m.key == k && m.enabled != on) {
+                self.set_enabled(&k, on)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes mods (their list entries and files) into one .zip that `import` reads back: all of
+    /// them, or only those in `only` (which then come back switched on).
+    pub fn export(&self, dest: &Path, only: Option<&[String]>) -> Result<usize, String> {
         let paks = self.paks_dir();
         let mut z = zip::ZipWriter::new(fs::File::create(dest).map_err(|e| e.to_string())?);
         let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        let pack = ModPack { version: 1, mods: self.mods.clone() };
+        let mods: Vec<InstalledMod> = match only {
+            Some(keys) => self.mods.iter().filter(|m| keys.contains(&m.key)).map(|m| InstalledMod { enabled: true, ..m.clone() }).collect(),
+            None => self.mods.clone(),
+        };
+        let pack = ModPack { version: 1, mods: mods.clone() };
         z.start_file("modpack.json", opt).map_err(|e| e.to_string())?;
         std::io::Write::write_all(&mut z, serde_json::to_string_pretty(&pack).map_err(|e| e.to_string())?.as_bytes()).map_err(|e| e.to_string())?;
-        for m in &self.mods {
+        for m in &mods {
             if let Some(dir) = self.ue4ss_dirs().into_iter().map(|d| d.join(&m.ue4ss)).find(|d| !m.ue4ss.is_empty() && d.is_dir()) {
                 for rel in files_below(&dir) {
                     let name = rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect::<Vec<_>>().join("/");
@@ -695,7 +771,7 @@ impl Library {
             }
         }
         z.finish().map_err(|e| e.to_string())?;
-        Ok(self.mods.len())
+        Ok(mods.len())
     }
 
     /// Installs every mod from an `export` file, keeping each one's details and on/off state.
@@ -805,41 +881,62 @@ fn extract_mod_files(zip_path: &Path, dest: &Path) -> Result<Vec<PathBuf>, Strin
     Ok(out)
 }
 
-/// Finds the game through Steam's library list.
+/// One value from the Windows registry (`reg query`), or None.
+fn reg_value(key: &str, name: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let out = quiet("reg").args(["query", key, "/v", name]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines().find_map(|l| l.split_once("REG_EXPAND_SZ").or_else(|| l.split_once("REG_SZ")).map(|(_, v)| v.trim().to_string())).filter(|v| !v.is_empty())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (key, name);
+        None
+    }
+}
+
+/// Finds the game: Steam's own uninstall entry for it, else every Steam library (Steam's folder
+/// from the registry, wherever it was installed) and the game's install folder from its manifest.
 pub fn detect_game_dir() -> Option<PathBuf> {
-    let mut steam_roots = vec![PathBuf::from(r"C:\Program Files (x86)\Steam"), PathBuf::from(r"C:\Program Files\Steam")];
+    let ok = |p: PathBuf| p.join("RogueCore").is_dir().then_some(p);
+    for root in ["HKLM", "HKCU"] {
+        let key = format!(r"{root}\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App {STEAM_APP_ID}");
+        if let Some(p) = reg_value(&key, "InstallLocation").map(PathBuf::from).and_then(ok) {
+            return Some(p);
+        }
+    }
+    let mut steam_roots: Vec<PathBuf> = [(r"HKCU\Software\Valve\Steam", "SteamPath"), (r"HKLM\SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"), (r"HKLM\SOFTWARE\Valve\Steam", "InstallPath")]
+        .iter()
+        .filter_map(|(k, v)| reg_value(k, v))
+        .map(|p| PathBuf::from(p.replace('/', "\\")))
+        .collect();
+    steam_roots.extend([PathBuf::from(r"C:\Program Files (x86)\Steam"), PathBuf::from(r"C:\Program Files\Steam")]);
     let mut libs = Vec::new();
-    for root in steam_roots.drain(..) {
-        let vdf = root.join("steamapps").join("libraryfolders.vdf");
-        if let Ok(t) = fs::read_to_string(&vdf) {
-            for line in t.lines() {
-                let l = line.trim();
-                if l.starts_with("\"path\"") {
-                    if let Some(v) = l.split('"').nth(3) {
-                        libs.push(PathBuf::from(v.replace("\\\\", "\\")));
-                    }
-                }
-            }
+    for root in steam_roots {
+        if let Ok(t) = fs::read_to_string(root.join("steamapps").join("libraryfolders.vdf")) {
+            libs.extend(t.lines().map(str::trim).filter(|l| l.starts_with("\"path\"")).filter_map(|l| l.split('"').nth(3)).map(|v| PathBuf::from(v.replace("\\\\", "\\"))));
         }
         libs.push(root);
     }
-    libs.into_iter().map(|l| l.join("steamapps").join("common").join(GAME_DIR_NAME)).find(|p| p.join("RogueCore").is_dir())
+    libs.into_iter().find_map(|lib| {
+        let apps = lib.join("steamapps");
+        // The manifest names the folder Steam installed the game into.
+        let dir = fs::read_to_string(apps.join(format!("appmanifest_{STEAM_APP_ID}.acf")))
+            .ok()
+            .and_then(|t| t.lines().map(str::trim).find(|l| l.starts_with("\"installdir\"")).and_then(|l| l.split('"').nth(3)).map(String::from))
+            .unwrap_or_else(|| GAME_DIR_NAME.to_string());
+        ok(apps.join("common").join(dir))
+    })
 }
 
 /// The person's Downloads folder: Windows' own setting (it can be moved), else %USERPROFILE%\Downloads.
 pub fn downloads_folder() -> PathBuf {
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
-    #[cfg(windows)]
-    {
-        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
-        if let Ok(out) = quiet("reg").args(["query", key, "/v", "{374DE290-123F-4565-9164-39C4925E467B}"]).output() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Some(v) = text.lines().find_map(|l| l.split_once("REG_EXPAND_SZ").or_else(|| l.split_once("REG_SZ")).map(|(_, v)| v.trim().to_string())) {
-                let p = PathBuf::from(v.replace("%USERPROFILE%", &home.to_string_lossy()));
-                if p.is_dir() {
-                    return p;
-                }
-            }
+    if let Some(v) = reg_value(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", "{374DE290-123F-4565-9164-39C4925E467B}") {
+        let p = PathBuf::from(v.replace("%USERPROFILE%", &home.to_string_lossy()));
+        if p.is_dir() {
+            return p;
         }
     }
     home.join("Downloads")
@@ -891,6 +988,15 @@ pub fn register_nxm_handler() -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
+    fn finds_game_where_steam_says() {
+        // Only meaningful on a PC with the game installed through Steam.
+        if reg_value(&format!(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App {STEAM_APP_ID}"), "InstallLocation").is_some() {
+            assert!(detect_game_dir().is_some_and(|p| p.join("RogueCore").is_dir()));
+        }
+        assert!(reg_value(r"HKCU\Software\NoSuchKeyForTest", "x").is_none());
+    }
+
+    #[test]
     fn install_toggle_remove() {
         let root = std::env::temp_dir().join(format!("cmm-test-{}", now()));
         let paks = root.join("game").join("RogueCore").join("Content").join("Paks");
@@ -915,7 +1021,14 @@ mod tests {
         let k = lib.install(&src, InstalledMod { name: "Nice Mod".into(), ..Default::default() }).unwrap();
         lib.set_enabled(&k, false).unwrap();
         let pack = root.join("pack.zip");
-        lib.export(&pack).unwrap();
+        // A profile with only "Nice Mod" on: applying it switches the other mod off and this one on.
+        lib.apply_profile(std::slice::from_ref(&k)).unwrap();
+        assert_eq!(lib.enabled_keys(), vec![k.clone()]);
+        let only = root.join("only.zip");
+        assert_eq!(lib.export(&only, Some(std::slice::from_ref(&k))).unwrap(), 1);
+        let others: Vec<String> = lib.mods.iter().map(|m| m.key.clone()).filter(|x| *x != k).collect();
+        lib.apply_profile(&others).unwrap();
+        lib.export(&pack, None).unwrap();
         lib.remove(&k).unwrap();
         assert_eq!(lib.import(&pack).unwrap(), 2);
         let m = lib.mods.iter().find(|m| m.key == k).unwrap();
@@ -956,9 +1069,20 @@ mod tests {
         let m = lib.mods.iter().find(|m| m.key == k).unwrap();
         assert!(!m.enabled && m.ue4ss == "NegotiationMoreChoices");
         assert!(!lib.mods.iter().any(|m| m.ue4ss == "BPModLoaderMod"), "UE4SS's own mods stay out of the list");
+        // A UE4SS mod shipped as .7z/.rar goes through Windows' tar (here a zip under a .7z name,
+        // which tar reads by its content).
+        let seven = root.join("Joinable 200 1 2026-12-20T10-00Z abc.7z");
+        {
+            let mut z = zip::ZipWriter::new(fs::File::create(&seven).unwrap());
+            z.start_file("JoinableMod/Scripts/main.lua", zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut z, b"print(1)").unwrap();
+            z.finish().unwrap();
+        }
+        lib.install(&seven, InstalledMod { nexus_id: Some(200), ..Default::default() }).unwrap();
+        assert!(umods.join("JoinableMod").join("Scripts").join("main.lua").exists());
         // Export / import keeps the UE4SS mod.
         let pack2 = root.join("pack2.zip");
-        lib.export(&pack2).unwrap();
+        lib.export(&pack2, None).unwrap();
         lib.remove(&k).unwrap();
         assert!(!dir.exists());
         lib.import(&pack2).unwrap();

@@ -160,6 +160,11 @@ struct App {
     key_edit: String,
     confirm_delete: Option<String>,
     confirm_remove_all: bool,
+    /// Name being typed for a new mod profile (Some while the window is open).
+    new_profile: Option<String>,
+    export_dialog: bool,
+    /// 0 all mods, 1 only enabled, 2+ a profile.
+    export_choice: usize,
     /// Pages to go back / forward to (mouse side buttons, Alt+arrows, the arrows in the top bar).
     back_stack: Vec<Page>,
     fwd_stack: Vec<Page>,
@@ -317,6 +322,9 @@ impl App {
             store_shown: 48,
             confirm_delete: None,
             confirm_remove_all: false,
+            new_profile: None,
+            export_dialog: false,
+            export_choice: 0,
             back_stack: Vec::new(),
             fwd_stack: Vec::new(),
             last_page: Page::Library,
@@ -524,12 +532,19 @@ impl App {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 url.hash(&mut h);
                 let file = cache.join(format!("{:016x}.img", h.finish()));
-                let bytes = std::fs::read(&file).ok().or_else(|| {
-                    let b = nexus::fetch_bytes(&url)?;
-                    let _ = std::fs::write(&file, &b);
-                    Some(b)
+                let decode = |b: Vec<u8>| image::load_from_memory(&b).ok().map(|i| (b, i));
+                // Only real pictures are kept: a busy server can answer with an error page, and a
+                // cached error page would hide the picture on that PC for good. A miss is tried again.
+                let fetched = std::fs::read(&file).ok().and_then(decode).or_else(|| {
+                    [0u64, 1500, 4000].iter().find_map(|wait| {
+                        std::thread::sleep(std::time::Duration::from_millis(*wait));
+                        nexus::fetch_bytes(&url).and_then(decode)
+                    })
+                    .inspect(|(b, _)| {
+                        let _ = std::fs::write(&file, b);
+                    })
                 });
-                let img = bytes.and_then(|b| image::load_from_memory(&b).ok()).map(|i| {
+                let img = fetched.map(|(_, i)| i).map(|i| {
                     let i = trim_transparent(i.to_rgba8());
                     let i = image::DynamicImage::ImageRgba8(i).thumbnail(640, 640).to_rgba8();
                     egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw())
@@ -788,6 +803,14 @@ impl App {
         self.page = Page::Library;
     }
 
+    /// Reads the Paks folder again and gives what's new its Nexus page and update check
+    /// (a game folder picked after the store loaded would otherwise stay all "local").
+    fn rescan(&mut self) {
+        self.lib.scan();
+        self.link_local_mods();
+        self.check_updates();
+    }
+
     /// Gives .pak files found in the game folder their Nexus page (picture, author)
     /// when the file name matches a Nexus mod name exactly, ignoring versions and punctuation.
     fn link_local_mods(&mut self) {
@@ -875,9 +898,138 @@ impl App {
         Some(s)
     }
 
-    fn export_mods(&mut self) {
+    /// Mod profiles: pick one to switch to it, save the mods that are on now as a new profile,
+    /// update or delete the chosen one.
+    fn profile_bar(&mut self, ui: &mut Ui) {
+        let c = pal();
+        let active = self.lib.settings.profiles.iter().position(|p| p.name == self.lib.settings.active_profile);
+        let now_on = {
+            let mut v = self.lib.enabled_keys();
+            v.sort();
+            v
+        };
+        let changed = active.is_some_and(|i| {
+            let mut v = self.lib.settings.profiles[i].mods.clone();
+            v.sort();
+            v != now_on
+        });
+        let mut switch_to = None;
+        card(ui, 10, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t("Profil", "Profile")).family(semibold()).color(c.fg));
+                let label = active.map_or(t("Kein Profil", "No profile").to_string(), |i| self.lib.settings.profiles[i].name.clone());
+                egui::ComboBox::from_id_salt("profile").selected_text(label).width(220.0).show_ui(ui, |ui| {
+                    for (i, p) in self.lib.settings.profiles.iter().enumerate() {
+                        if ui.selectable_label(active == Some(i), crate::tf!("{}  ({} Mods)", "{}  ({} mods)", p.name, p.mods.len())).clicked() {
+                            switch_to = Some(i);
+                        }
+                    }
+                    if self.lib.settings.profiles.is_empty() {
+                        ui.label(RichText::new(t("Noch keine Profile", "No profiles yet")).color(c.muted_fg));
+                    }
+                });
+                if changed {
+                    ui.label(RichText::new(t("● geändert", "● changed")).small().color(Color32::from_rgb(240, 190, 70))).on_hover_text(t("Die aktiven Mods weichen vom Profil ab – „Speichern“ übernimmt sie.", "The enabled mods differ from the profile – “Save” takes them over."));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(i) = active {
+                        if danger_button(ui, "🗑").on_hover_text(t("Profil löschen (die Mods bleiben)", "Delete profile (the mods stay)")).clicked() {
+                            self.lib.settings.profiles.remove(i);
+                            self.lib.settings.active_profile.clear();
+                            self.lib.save();
+                        } else if changed && outline_button(ui, t("💾 Speichern", "💾 Save")).on_hover_text(t("Die jetzt aktiven Mods in dieses Profil übernehmen", "Put the mods that are on now into this profile")).clicked() {
+                            self.lib.settings.profiles[i].mods = self.lib.enabled_keys();
+                            self.lib.save();
+                            self.toast(t("Profil gespeichert", "Profile saved"), false);
+                        }
+                    }
+                    if outline_button(ui, t("➕ Neues Profil", "➕ New profile")).on_hover_text(t("Die jetzt aktiven Mods als Profil speichern", "Save the mods that are on now as a profile")).clicked() {
+                        self.new_profile = Some(String::new());
+                    }
+                });
+            });
+        });
+        ui.add_space(8.0);
+        if let Some(i) = switch_to {
+            let p = self.lib.settings.profiles[i].clone();
+            match self.lib.apply_profile(&p.mods) {
+                Ok(()) => {
+                    self.lib.settings.active_profile = p.name.clone();
+                    self.lib.save();
+                    self.toast(crate::tf!("Profil „{}“ aktiv", "Profile “{}” active", p.name), false);
+                }
+                Err(e) => self.toast(e, true),
+            }
+        }
+    }
+
+    /// The windows for naming a new profile and for choosing what to export.
+    fn profile_dialogs(&mut self, ctx: &egui::Context) {
+        let frame = egui::Frame::new().fill(pal().card).stroke(Stroke::new(1.0f32, pal().border)).corner_radius(CornerRadius::same(RADIUS)).inner_margin(Margin::same(16));
+        if let Some(mut name) = self.new_profile.take() {
+            let mut keep = true;
+            egui::Window::new(t("Neues Profil", "New profile")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).frame(frame).show(ctx, |ui| {
+                ui.label(RichText::new(crate::tf!("Speichert die {} gerade aktiven Mods unter einem Namen.", "Saves the {} mods that are on now under a name.", self.lib.enabled_keys().len())).color(pal().muted_fg));
+                ui.add_space(6.0);
+                let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(t("z. B. Multiplayer", "e.g. Multiplayer")).desired_width(280.0));
+                r.request_focus();
+                let taken = self.lib.settings.profiles.iter().any(|p| p.name.eq_ignore_ascii_case(name.trim()));
+                if taken {
+                    ui.label(RichText::new(t("Diesen Namen gibt es schon.", "That name is taken.")).small().color(pal().destructive));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let ok = !name.trim().is_empty() && !taken;
+                    if ui.add_enabled_ui(ok, |ui| primary_button(ui, t("Speichern", "Save"))).inner.clicked() || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                        self.lib.settings.profiles.push(library::Profile { name: name.trim().to_string(), mods: self.lib.enabled_keys() });
+                        self.lib.settings.active_profile = name.trim().to_string();
+                        self.lib.save();
+                        keep = false;
+                    }
+                    if outline_button(ui, t("Abbrechen", "Cancel")).clicked() {
+                        keep = false;
+                    }
+                });
+            });
+            if keep {
+                self.new_profile = Some(name);
+            }
+        }
+        if self.export_dialog {
+            let mut close = false;
+            egui::Window::new(t("Mods exportieren", "Export mods")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).frame(frame).show(ctx, |ui| {
+                ui.label(RichText::new(t("Welche Mods sollen in die .zip?", "Which mods go into the .zip?")).color(pal().fg));
+                ui.add_space(6.0);
+                ui.radio_value(&mut self.export_choice, 0, crate::tf!("Alle Mods ({})", "All mods ({})", self.lib.mods.len()));
+                ui.radio_value(&mut self.export_choice, 1, crate::tf!("Nur aktivierte ({})", "Only enabled ({})", self.lib.enabled_keys().len()));
+                for (i, p) in self.lib.settings.profiles.iter().enumerate() {
+                    ui.radio_value(&mut self.export_choice, i + 2, crate::tf!("Profil „{}“ ({})", "Profile “{}” ({})", p.name, p.mods.len()));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, t("Exportieren…", "Export…")).clicked() {
+                        let only = match self.export_choice {
+                            0 => None,
+                            1 => Some(self.lib.enabled_keys()),
+                            i => self.lib.settings.profiles.get(i - 2).map(|p| p.mods.clone()),
+                        };
+                        close = true;
+                        self.export_mods(only);
+                    }
+                    if outline_button(ui, t("Abbrechen", "Cancel")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if close {
+                self.export_dialog = false;
+            }
+        }
+    }
+
+    fn export_mods(&mut self, only: Option<Vec<String>>) {
         let Some(dest) = rfd::FileDialog::new().add_filter("Mod-Paket", &["zip"]).set_file_name("rogue-core-mods.zip").save_file() else { return };
-        match self.lib.export(&dest) {
+        match self.lib.export(&dest, only.as_deref()) {
             Ok(n) => self.toast(crate::tf!("{} Mods exportiert nach {}", "Exported {} mods to {}", n, dest.display()), false),
             Err(e) => self.toast(crate::tf!("Export fehlgeschlagen: {}", "Export failed: {}", e), true),
         }
@@ -1109,16 +1261,17 @@ impl App {
                 s.page = Page::AddMods;
             }
             if outline_button(ui, t("🔄 Neu einlesen", "🔄 Rescan")).clicked() {
-                s.lib.scan();
+                s.rescan();
                 s.toast(t("Paks-Ordner neu eingelesen", "Paks folder rescanned"), false);
             }
             if outline_button(ui, t("⬇ Importieren", "⬇ Import")).on_hover_text(t("Mods aus einer exportierten .zip installieren", "Install mods from an exported .zip")).clicked() {
                 s.import_mods();
             }
-            if outline_button(ui, t("⬆ Exportieren", "⬆ Export")).on_hover_text(t("Alle Mods samt Dateien in eine .zip speichern", "Save all mods with their files into a .zip")).clicked() {
-                s.export_mods();
+            if outline_button(ui, t("⬆ Exportieren", "⬆ Export")).on_hover_text(t("Mods samt Dateien in eine .zip speichern", "Save mods with their files into a .zip")).clicked() {
+                s.export_dialog = true;
             }
         });
+        self.profile_bar(ui);
         if self.lib.paks_dir().is_none() {
             notice(ui, t("Der Spielordner von Deep Rock Galactic: Rogue Core wurde nicht gefunden. Lege ihn in den Einstellungen fest.", "The Deep Rock Galactic: Rogue Core game folder was not found. Set it in Settings."), pal().destructive);
             ui.add_space(8.0);
@@ -1293,7 +1446,7 @@ impl App {
                     }
                 });
                 ui.label(RichText::new(t("Sortieren nach", "Sort by")).color(pal().muted_fg));
-                let fresh_labels = [t("Alle Stände", "Any status"), t("✔ Aktuell", "✔ Up to date"), t("⚠ Evtl. veraltet", "⚠ Maybe outdated")];
+                let fresh_labels = [t("Alle Stände", "Any status"), t("✔ Fürs aktuelle Spiel", "✔ For the current game"), t("⚠ Evtl. veraltet", "⚠ Maybe outdated")];
                 egui::ComboBox::from_id_salt("fresh").selected_text(fresh_labels[self.store_fresh as usize]).show_ui(ui, |ui| {
                     for (i, l) in fresh_labels.iter().enumerate() {
                         ui.selectable_value(&mut self.store_fresh, i as u8, *l);
@@ -1345,13 +1498,18 @@ impl App {
         let img = rect.with_max_y(rect.top() + 128.0);
         let tex = if ui.is_rect_visible(rect) { self.thumb(&m.thumb) } else { None };
         draw_cover(ui, img, tex.as_ref(), &m.name);
-        if self.lib.mods.iter().any(|x| x.nexus_id == Some(m.id)) {
-            overlay_badge(ui, img, t("✔ Installiert", "✔ Installed"), pal().secondary);
+        if let Some(x) = self.lib.mods.iter().find(|x| x.nexus_id == Some(m.id)) {
+            if self.update_available(x) {
+                overlay_badge(ui, img, t("⬆ Update", "⬆ Update"), pal().primary);
+            } else {
+                overlay_badge(ui, img, t("✔ Installiert", "✔ Installed"), pal().secondary);
+            }
         } else if is_new(&m.created) {
             overlay_badge(ui, img, t("Neu", "New"), NEW);
         }
         match self.fresh(m) {
-            Some(true) => overlay_badge_at(ui, img, t("✔ Aktuell", "✔ Up to date"), FRESH, true),
+            // About the game's last patch, not about the version you have installed.
+            Some(true) => overlay_badge_at(ui, img, t("✔ Fürs aktuelle Spiel", "✔ For the current game"), FRESH, true),
             Some(false) => overlay_badge_at(ui, img, t("⚠ Evtl. veraltet", "⚠ Maybe outdated"), WARN, true),
             None => {}
         }
@@ -1396,7 +1554,7 @@ impl App {
                             }
                             pill(ui, &crate::tf!("Aktualisiert {}", "Updated {}", fmt_date(&m.updated)), pal().muted, pal().fg);
                             match self.fresh(m) {
-                                Some(true) => pill(ui, t("✔ Aktuell", "✔ Up to date"), FRESH, on(FRESH)),
+                                Some(true) => pill(ui, t("✔ Fürs aktuelle Spiel", "✔ For the current game"), FRESH, on(FRESH)),
                                 Some(false) => pill(ui, t("⚠ Evtl. veraltet", "⚠ Maybe outdated"), WARN, on(WARN)),
                                 None => {}
                             }
@@ -1589,10 +1747,10 @@ impl App {
             p.text(r.center() + vec2(0.0, 20.0), egui::Align2::CENTER_CENTER, t("Dateien hier ablegen oder klicken zum Auswählen", "Drop files here, or click to select"), egui::FontId::proportional(15.0), pal().fg);
             p.text(r.center() + vec2(0.0, 42.0), egui::Align2::CENTER_CENTER, ".pak · .zip", egui::FontId::proportional(12.0), pal().muted_fg);
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                picked = rfd::FileDialog::new().add_filter("Mods", &["zip", "pak"]).pick_files();
+                picked = rfd::FileDialog::new().add_filter("Mods", &["zip", "7z", "rar", "pak"]).pick_files();
             }
             ui.add_space(8.0);
-            ui.label(RichText::new(t(".rar und .7z werden noch nicht unterstützt – bitte vorher entpacken.", ".rar and .7z aren't supported yet – please unpack them first.")).small().color(pal().muted_fg));
+            ui.label(RichText::new(t(".zip, .7z, .rar und lose .pak-Dateien. .7z/.rar entpackt Windows selbst – klappt das nicht, bitte vorher entpacken.", ".zip, .7z, .rar and loose .pak files. Windows unpacks .7z/.rar itself – if that fails, please unpack them first.")).small().color(pal().muted_fg));
         });
         if let Some(files) = picked {
             self.install_local(files);
@@ -1738,14 +1896,14 @@ impl App {
                     if outline_button(ui, t("Ändern…", "Change…")).clicked() {
                         if let Some(d) = rfd::FileDialog::new().pick_folder() {
                             self.lib.settings.game_dir = d.to_string_lossy().into();
-                            self.lib.scan();
+                            self.rescan();
                         }
                     }
                     if outline_button(ui, t("Automatisch suchen", "Find automatically")).clicked() {
                         match library::detect_game_dir() {
                             Some(g) => {
                                 self.lib.settings.game_dir = g.to_string_lossy().into();
-                                self.lib.scan();
+                                self.rescan();
                                 self.toast(t("Spiel gefunden", "Game found"), false);
                             }
                             None => self.toast(t("Spiel in den Steam-Bibliotheken nicht gefunden", "Game not found in the Steam libraries"), true),
@@ -3508,6 +3666,7 @@ impl eframe::App for App {
         }
         self.delete_dialog(ctx);
         self.remove_all_dialog(ctx);
+        self.profile_dialogs(ctx);
         self.draw_toasts(ctx);
         if self.downloads.iter().any(|d| matches!(d.state, DlState::Running)) || self.thumbs.values().any(|t| matches!(t, Thumb::Loading)) {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
